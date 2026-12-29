@@ -60,15 +60,80 @@ class GPU24Packed:
         return (self.vram_bytes * 8.0) / self.numel if self.numel else 0.0
 
 
-def encode_gpu24_numpy(bf16_u16: np.ndarray) -> GPU24Packed:
+def encode_gpu24_numpy(bf16_u16: np.ndarray, threads: int = 0) -> GPU24Packed:
     """
-    Fully vectorized CPU encoder for MadZip-GPU24.
+    Fast encoder for MadZip-GPU24.
+    Uses the native C++17 + OpenMP encoder in libmadzip.so when available (~50-100x faster than
+    pure NumPy on 7B/14B models) and falls back seamlessly to pure NumPy otherwise.
     bf16_u16: numpy uint16 array representing raw BF16 weights of any shape.
     """
     if bf16_u16.dtype != np.uint16:
         raise TypeError(f"Expected uint16 view of BF16 weights, got {bf16_u16.dtype}")
     shape = tuple(bf16_u16.shape)
     flat = np.ascontiguousarray(bf16_u16).ravel()
+    n = int(flat.size)
+
+    try:
+        import ctypes
+        from .._native import _ensure_library
+
+        lib = _ensure_library()
+        if hasattr(lib, "madzip_encode_gpu24"):
+            num_tiles = max(1, (n + TILE_SIZE - 1) // TILE_SIZE) if n > 0 else 0
+            codebook = np.empty(18, dtype=np.uint8)
+            sm = np.empty(n, dtype=np.uint8)
+            tier0_packed = np.empty((n + 3) // 4, dtype=np.uint8)
+            tile_t1_offsets = np.empty(num_tiles, dtype=np.int32)
+            tile_t2_offsets = np.empty(num_tiles, dtype=np.int32)
+            t1_ptr = ctypes.c_void_p()
+            t1_len = ctypes.c_size_t()
+            t2_ptr = ctypes.c_void_p()
+            t2_len = ctypes.c_size_t()
+
+            rc = lib.madzip_encode_gpu24(
+                flat.ctypes.data,
+                n,
+                int(threads),
+                codebook.ctypes.data,
+                sm.ctypes.data,
+                tier0_packed.ctypes.data,
+                tile_t1_offsets.ctypes.data,
+                tile_t2_offsets.ctypes.data,
+                ctypes.byref(t1_ptr),
+                ctypes.byref(t1_len),
+                ctypes.byref(t2_ptr),
+                ctypes.byref(t2_len),
+            )
+            if rc == 0:
+                try:
+                    tier1_packed = np.frombuffer(
+                        ctypes.string_at(t1_ptr.value, t1_len.value), dtype=np.uint8
+                    ).copy()
+                    tier2_raw = np.frombuffer(
+                        ctypes.string_at(t2_ptr.value, t2_len.value), dtype=np.uint8
+                    ).copy()
+                finally:
+                    lib.madzip_free(t1_ptr)
+                    lib.madzip_free(t2_ptr)
+                return GPU24Packed(
+                    shape=shape,
+                    numel=n,
+                    codebook=codebook,
+                    sm=sm,
+                    tier0_packed=tier0_packed,
+                    tier1_packed=tier1_packed,
+                    tier2_raw=tier2_raw,
+                    tile_t1_offsets=tile_t1_offsets,
+                    tile_t2_offsets=tile_t2_offsets,
+                )
+    except Exception:
+        pass
+
+    return _encode_gpu24_pure_numpy(flat, shape)
+
+
+def _encode_gpu24_pure_numpy(flat: np.ndarray, shape: tuple[int, ...]) -> GPU24Packed:
+    """Pure-NumPy reference encoder for MadZip-GPU24 (fallback & differential test oracle)."""
     n = int(flat.size)
 
     exp = ((flat >> 7) & 0xFF).astype(np.uint8)

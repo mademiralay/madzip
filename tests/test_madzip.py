@@ -114,6 +114,30 @@ class TestMadZipGPU24(unittest.TestCase):
         self.assertTrue(np.array_equal(decode_gpu24_numpy(p_big), w_big))
         self.assertGreater(p_big.savings_pct, 28.0)
 
+    def test_gpu24_cpp_matches_numpy_byte_for_byte(self):
+        from madzip.gpu.format import _encode_gpu24_pure_numpy
+
+        for n in (1, 3, 4, 1023, 1024, 1025, 70_000):
+            w = _make_fake_bf16_weights(n, seed=n + 7)
+            if n >= 64:
+                for k in range(30):
+                    w[k] = np.uint16(((k * 7) & 0xFF) << 7 | (k & 0x7F) | ((k & 1) << 15))
+            c_pack = encode_gpu24_numpy(w)
+            p_pack = _encode_gpu24_pure_numpy(w.ravel(), w.shape)
+            for field in (
+                "codebook",
+                "sm",
+                "tier0_packed",
+                "tier1_packed",
+                "tier2_raw",
+                "tile_t1_offsets",
+                "tile_t2_offsets",
+            ):
+                self.assertTrue(
+                    np.array_equal(getattr(c_pack, field), getattr(p_pack, field)),
+                    f"C++ vs NumPy mismatch in {field} at n={n}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

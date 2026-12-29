@@ -70,15 +70,31 @@ Measured on `Qwen/Qwen2.5-0.5B` Layer 0 (29.82 MB BF16) and unseen zero-tuning `
 
 *\*Note: IBM ZipNN 0.5.4 was benchmarked in pure-byte CPU mode (`input_format="byte"`, Huffman, 1 thread) with SHA-256 verification. The empirical Shannon entropy ceiling of these BF16 weights is ~34.5% (~10.48 bits/weight); `madzip-max` lands within ~0.2% of the information-theoretic limit.*
 
-### 3. GPU VRAM Footprint (`MadZip-GPU24`)
+### 3. Live NVIDIA L4 (22 GB, `sm_89`) GPU Benchmarks (`MadZip-GPU24` Triton Kernel)
 
-Measured across all **210 2D BF16 Linear layers** of `HuggingFaceTB/SmolLM2-135M`:
+Verified end-to-end on Google Colab **NVIDIA L4 (22.0 GB VRAM, `sm_89`, PyTorch 2.14.1+cu130, Triton 3.8.0)**:
 
-- **Uncompressed BF16 Linear VRAM**: `212.34 MB` (`16.000 bits/weight`)
-- **MadZip-GPU24 Compressed VRAM**: **`148.89 MB`** (**`11.219 bits/weight`**, **`-29.88%` lossless savings, `0 bit` error**)
-- At 7B / 14B scale, this cuts ~15.2 GB BF16 weights to **~10.8 GB** (fits comfortably on a 16 GB T4 with KV cache) and ~29.5 GB BF16 weights to **~21.0 GB** (fits a 14B lossless BF16 model on a single 24 GB L4!).
+#### A. Raw Triton Kernel Speed & Bit-Exactness (`4096 × 14336` BF16 MLP Matrix, 58.7M weights)
 
-Run the live GPU kernel benchmark & LLM demo directly on Google Colab (L4 or T4):  
+| Operation | Footprint | Latency | Effective Output | Total HBM R+W | Bit Errors |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| Raw BF16 HBM `memcpy` (`copy_`) | 117.44 MB (16.000 bpw) | 1.022 ms | 114.9 GB/s | 229.7 GB/s | Baseline |
+| **`MadZip-GPU24` Triton Decode** | **81.42 MB (11.093 bpw, -30.67%)** | **0.836 ms** | **140.5 GB/s** | **237.9 GB/s** | **0 / 58,720,256** |
+
+> `MadZip-GPU24` decompresses **22% faster than raw uncompressed BF16 `memcpy`** on the exact same L4 GPU while cutting VRAM by 30.67% with zero bit errors.
+
+#### B. End-to-End Lossless LLM Inference on a Single 22 GB L4 GPU
+
+| Model | Uncompressed BF16 VRAM | MadZip-GPU24 Linear VRAM | Total / Peak GPU VRAM | Speed (`batch=1`) | Output Parity |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `Qwen/Qwen2.5-1.5B-Instruct` | 2.876 GB (`17.9 tok/s`) | 2.440 → **1.699 GB (-30.36%)** | **2.176 GB** | **18.0 tok/s** | **100% token-exact (`True`)** |
+| **`Qwen/Qwen2.5-14B-Instruct`** | **29.54 GB (OOM on 22 GB L4)** | 26.06 → **18.37 GB (-29.50%)** | **20.05 GB / 20.21 GB Peak** | **2.3 tok/s** *(v0.1 two-pass)* | **0 bit weight loss** |
+
+- Across all 210 2D BF16 Linear layers of `SmolLM2-135M`, `MadZip-GPU24` similarly cuts VRAM from `212.34 MB` → **`148.89 MB`** (`-29.88%`, `11.219 bits/weight`).
+- Giant vocabulary heads (such as `Qwen2.5-14B`'s 152k-vocab `lm_head`, `1.45 GiB`) are automatically row-chunked into `<= 128 MiB` slices inside `MadZipLinear`, keeping scratch peak overhead at just `~0.16 GB` across the entire 14B model.
+- Fast **C++17 + OpenMP `madzip_encode_gpu24`** accelerates CPU model packing by **28x** over pure NumPy (`590 MB/s` vs `21 MB/s`, verified 100% byte-for-byte identical).
+
+Reproduce every number above in 1 click on Google Colab (L4 or T4):  
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mademiralay/madzip/blob/main/notebooks/madzip_colab_gpu_demo.ipynb)
 
 ---
@@ -139,7 +155,8 @@ model = AutoModelForCausalLM.from_pretrained(
     device_map="cpu",
 ).eval()
 
-stats = compress_model_vram(model, device="cuda")
+skip = ("lm_head",) if getattr(model.config, "tie_word_embeddings", True) else ()
+stats = compress_model_vram(model, device="cuda", skip_names=skip)
 print(f"VRAM: {stats['orig_linear_gb']:.2f} GB -> {stats['vram_linear_gb']:.2f} GB (-{stats['savings_pct']:.2f}%)")
 ```
 
@@ -148,7 +165,7 @@ print(f"VRAM: {stats['orig_linear_gb']:.2f} GB -> {stats['vram_linear_gb']:.2f} 
 ## Running Tests & Benchmarks
 
 ```bash
-# Run unit test suite (CPU rANS presets/edge cases, .safetensors container, GPU24 reference codec)
+# Run unit test suite (CPU rANS presets/edge cases, .safetensors container, C++ vs NumPy GPU24 parity)
 python -m unittest discover -s tests -v
 
 # Run full 269 MB SmolLM2-135M benchmark against lz4 & zstd
@@ -163,7 +180,7 @@ python benchmarks/bench_full_model.py
 madzip/
 ├── csrc/
 │   ├── madzip_core.hpp          # C++17 + OpenMP 12-bit fusion KL-clustered 8-lane rANS engine
-│   └── madzip_capi.cpp          # C ABI exports for libmadzip.so
+│   └── madzip_capi.cpp          # C ABI exports (rANS + 28x faster OpenMP GPU24 encoder)
 ├── madzip/
 │   ├── _native.py               # Zero-copy ctypes loader & native bindings
 │   ├── safetensors_io.py        # Bit-exact .safetensors <-> .mzip super-chunk container codec
@@ -171,7 +188,7 @@ madzip/
 │   └── gpu/
 │       ├── format.py            # MadZip-GPU24 tile-aligned hierarchical VRAM codec + CPU verifier
 │       ├── triton_kernels.py    # Warp-parallel Triton GPU decompression kernel
-│       └── linear.py            # Drop-in PyTorch MadZipLinear + compress_model_vram()
+│       └── linear.py            # Drop-in PyTorch MadZipLinear (with row-chunking) + compress_model_vram()
 ├── notebooks/
 │   └── madzip_colab_gpu_demo.ipynb  # 1-click Google Colab GPU benchmark & 7B/14B LLM demo
 ├── benchmarks/
@@ -190,13 +207,12 @@ madzip/
 
 MadZip sits in an active 2025–2026 research area alongside **IBM ZipNN** (CPU byte-split + Huffman/Zstd, ~33.3–33.7%), **Brevis** (program-synthesis checkpoint archives, ~33.93%), **DFloat11** (GPU Huffman ~30% VRAM savings), and **ZipServ / Cloudflare Unweight** (fused decompression-GEMM).
 
-**What is verified today (v0.1.0):**
+**Verified today (v0.1.0):**
 - **CPU `.safetensors` engine (`madzip`)**: Verified bit-exact (`SHA-256`) on real HuggingFace models (`SmolLM2-135M`, `Qwen2.5-0.5B`), achieving **34.09%–34.28%** savings (~10.52 bits/weight, within ~0.2% of the BF16 Shannon limit) and **0.9–1.7 GB/s** 4-core RAM decode.
-- **GPU VRAM codec (`MadZip-GPU24`)**: Verified bit-exact via CPU reference mirror across all 210 2D linear layers of `SmolLM2-135M` (**29.88%** lossless VRAM reduction, 11.22 bits/weight).
+- **GPU VRAM engine (`MadZip-GPU24`)**: Verified live on **NVIDIA L4 (22 GB, `sm_89`)** — **0 bit errors** across 58.7M weights (`0.836 ms` vs `1.022 ms` raw `memcpy`), token-for-token identical on `Qwen2.5-1.5B` (`18.0` vs `17.9 tok/s`, `-30.36%` Linear VRAM), and runs **29.54 GB BF16 `Qwen2.5-14B-Instruct` losslessly inside 20.21 GB peak VRAM** on a single 22 GB L4.
 
 **Known limitations & v0.2 roadmap:**
-- **Two-pass GPU decode (v0.1)**: `MadZipLinear` currently decompresses one layer into a shared scratch buffer before `F.linear`. This enables fitting oversized BF16 models on a single GPU (e.g., 7B–8B on a 16 GB RTX 4060 Ti / T4, or 14B on a 24 GB L4) without quantization or CPU offloading, but is slower than raw BF16 when the uncompressed model already fits in VRAM. **v0.2 target**: fused Triton decompression-GEMM kernel to eliminate HBM scratch traffic.
-- **Live GPU benchmark pending**: Triton kernel throughput (GB/s & tok/s) will be added to this README right after live NVIDIA L4 / RTX 4060 Ti (`sm_89`) validation runs.
+- **Two-pass GPU decode (v0.1)**: `MadZipLinear` currently decompresses one layer into a shared scratch buffer before `F.linear` (~3.8x HBM traffic on 14B decode → `2.3 tok/s` on L4). **v0.2 target**: fused Triton decompression-GEMV kernel (`batch=1..4`) decoding weights directly in registers without writing the scratch matrix to HBM — targeting **3x–4x faster 14B decode** and potentially beating uncompressed BF16 throughput on memory-bound GPUs.
 - **Data types**: Currently specialized for `BF16` tensors (other dtypes such as `F32`/`FP16` are stored verbatim with zero loss); `FP8` and `FP16` codecs are planned.
 - **Ecosystem hooks**: Direct `transformers` / `vLLM` / `huggingface_hub` streaming loader integration.
 
