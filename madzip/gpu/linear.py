@@ -215,11 +215,15 @@ if HAS_TORCH:
         device: str | torch.device = "cuda",
         min_params: int = 65536,
         skip_names: tuple[str, ...] = ("lm_head",),
+        use_fused_gemv: bool = True,
+        only_bf16: bool = True,
     ) -> dict:
         """
-        Replace qualifying nn.Linear layers in-place with MadZipLinear (0-loss GPU24 VRAM storage).
+        Replace qualifying BF16 nn.Linear layers in-place with MadZipLinear (0-loss GPU24 VRAM storage).
+        Works transparently on any PyTorch nn.Module: LLMs (Qwen3, Llama, Gemma, DeepSeek, Phi-4),
+        MoE models, Vision-Language Models (VLMs), and Diffusion Transformers (FLUX / DiT).
         Moves compressed buffers directly onto `device` one layer at a time so models larger than
-        VRAM can be loaded directly from CPU onto a single smaller GPU!
+        VRAM can be loaded directly from CPU onto a single smaller GPU.
         """
         if not HAS_TRITON:
             raise ImportError("Triton is required for GPU inference.")
@@ -227,15 +231,19 @@ if HAS_TORCH:
         total_orig = 0
         total_comp = 0
         replaced = 0
+        skipped_non_bf16 = 0
 
         def _walk(module: nn.Module, prefix: str = ""):
-            nonlocal total_orig, total_comp, replaced
+            nonlocal total_orig, total_comp, replaced, skipped_non_bf16
             for name, child in list(module.named_children()):
                 full = f"{prefix}.{name}" if prefix else name
                 if isinstance(child, nn.Linear) and child.weight.numel() >= min_params:
                     if any(sk in full for sk in skip_names):
                         continue
-                    mz = MadZipLinear(child, device=device)
+                    if only_bf16 and child.weight.dtype != torch.bfloat16:
+                        skipped_non_bf16 += 1
+                        continue
+                    mz = MadZipLinear(child, device=device, use_fused_gemv=use_fused_gemv)
                     setattr(module, name, mz)
                     total_orig += mz.orig_bytes
                     total_comp += mz.vram_bytes
@@ -253,6 +261,7 @@ if HAS_TORCH:
 
         return {
             "layers_compressed": replaced,
+            "skipped_non_bf16": skipped_non_bf16,
             "orig_linear_gb": total_orig / (1024**3),
             "vram_linear_gb": total_comp / (1024**3),
             "savings_pct": (1.0 - total_comp / total_orig) * 100.0 if total_orig else 0.0,

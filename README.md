@@ -3,12 +3,13 @@
 **Zero-Quantization, Bit-Exact Lossless Compression for BF16 LLMs**
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mademiralay/madzip/blob/main/notebooks/madzip_colab_gpu_demo.ipynb)
+[![Hugging Face](https://img.shields.io/badge/Hugging%20Face-SmolLM2--135M--MadZip-FFD21E?logo=huggingface&logoColor=black)](https://huggingface.co/mademiralay/SmolLM2-135M-MadZip)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)
 ![C++17 + OpenMP](https://img.shields.io/badge/C%2B%2B17-OpenMP-00599C.svg)
 ![Triton GPU](https://img.shields.io/badge/GPU-Triton%20Kernel-76B900.svg)
 
-**MadZip** shrinks `bfloat16` Large Language Model weights by **~34.1% on disk/network** (`.safetensors` → `.mzip`, **1.0–1.7 GB/s** CPU RAM decode) and **~30% directly inside GPU VRAM** (`MadZip-GPU24` Triton kernel) with **0 bit errors (`SHA-256` bit-exact)** — no quantization, no calibration dataset, no perplexity drop.
+**MadZip** shrinks `bfloat16` AI model weights (LLMs, MoE, VLMs, Embeddings, and Diffusion Transformers) by **~34.1% on disk/network** (`.safetensors` → `.mzip`, **1.0–1.7 GB/s** CPU RAM decode) and **~30% directly inside GPU VRAM** (`MadZip-GPU24` Triton kernel) with **0 bit errors (`SHA-256` bit-exact)** — no quantization, no calibration dataset, no quality drop.
 
 Created by **Muhammet Ali Demiralay** ([@mademiralay](https://github.com/mademiralay)).
 
@@ -98,6 +99,24 @@ Verified end-to-end on Google Colab **NVIDIA L4 (22.0 GB VRAM, `sm_89`, PyTorch 
 Reproduce every number above in 1 click on Google Colab (L4 or T4):  
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mademiralay/madzip/blob/main/notebooks/madzip_colab_gpu_demo.ipynb)
 
+### 4. Cross-Architecture & Multi-Modality Proof (9 Models, 6 Vendors, 5 Modalities — `0` Bit Errors)
+
+MadZip operates directly at the IEEE-754 `BF16` bit level and is **100% architecture-agnostic**. Verified bit-exact (`SHA-256` on `.safetensors` disk archive + bit-exact `MadZip-GPU24` roundtrip across Linear layers) via [`benchmarks/bench_multidomain.py`](benchmarks/bench_multidomain.py):
+
+| Model | Family / Vendor | Modality | Original | `.mzip` (`fast`) | Disk Savings | GPU24 VRAM | GPU24 bpw | Bit Errors |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `microsoft/Phi-4-mini-instruct` *(2/2)* | Microsoft | Dense LLM | 2,640 MiB | **1,734 MiB** | **-34.34%** | **-30.69%** | 11.090 | **0** |
+| `unsloth/Llama-3.2-1B-Instruct` | Meta | Dense LLM | 2,357 MiB | **1,549 MiB** | **-34.30%** | **-30.25%** | 11.159 | **0** |
+| `unsloth/gemma-3-1b-it` | Google | Dense LLM | 1,907 MiB | **1,255 MiB** | **-34.21%** | **-30.36%** | 11.142 | **0** |
+| `deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B` | DeepSeek | Reasoning LLM | 3,390 MiB | **2,231 MiB** | **-34.18%** | **-30.22%** | 11.164 | **0** |
+| `Qwen/Qwen3-0.6B` | Alibaba | Dense LLM | 1,434 MiB | **944 MiB** | **-34.17%** | **-29.87%** | 11.221 | **0** |
+| `Qwen/Qwen3-30B-A3B` *(shard 1/16)* | Alibaba | **30B MoE (3B active)** | 3,814 MiB | **2,513 MiB** | **-34.12%** | **-29.75%** | 11.239 | **0** |
+| `Qwen/Qwen3-Embedding-0.6B` | Alibaba | **Embedding** | 1,136 MiB | **749 MiB** | **-34.12%** | **-29.90%** | 11.216 | **0** |
+| `shuttleai/shuttle-3-diffusion` *(DiT 3/3)* | FLUX 12B DiT | **Image Diffusion** | 3,691 MiB | **2,434 MiB** | **-34.07%** | **-28.91%** | 11.374 | **0** |
+| `HuggingFaceTB/SmolVLM-256M-Instruct` | Hugging Face | **Vision-Language** | 489 MiB | **323 MiB** | **-34.01%** | **-30.23%** | 11.163 | **0** |
+
+> Across **every** tested BF16 architecture — Dense LLMs, Reasoning LLMs, 30B MoE (1,052 expert `nn.Linear` layers per shard), Vision-Language Models, Embeddings, and 12B FLUX Image Diffusion Transformers — MadZip delivers **34.0%–34.3% lossless disk savings** and **28.9%–30.7% lossless GPU VRAM savings** with **zero bit errors**.
+
 ---
 
 ## Quickstart
@@ -143,15 +162,17 @@ unpack_safetensors("model.safetensors.mzip", "restored.safetensors", verify_hash
 
 ### PyTorch GPU VRAM Lossless Inference (`MadZipLinear`)
 
+Works transparently on **any** PyTorch `nn.Module` containing `BF16` `nn.Linear` layers — Dense LLMs (`Qwen3`, `Llama 3`, `Gemma 3`, `DeepSeek-R1`, `Phi-4`), **MoE** (`Qwen3-30B-A3B`), **VLMs** (`SmolVLM`, `Qwen3-VL`), and **Image/Video Diffusion Transformers** (`FLUX`, `Shuttle-3`, `DiT`). By default `only_bf16=True` leaves any `FP32`/`FP16` router or norm layers untouched for strict 0-bit-loss safety.
+
 ```python
 import torch
 from transformers import AutoModelForCausalLM
 from madzip.gpu import compress_model_vram
 
-# Load on CPU in exact BF16, then stream compressed Linear layers onto a single GPU
+# Works with Qwen3-14B, Phi-4, Gemma-3-12B, DeepSeek-R1-14B, Qwen3-30B-A3B MoE, etc.
 model = AutoModelForCausalLM.from_pretrained(
-    "Qwen/Qwen2.5-14B-Instruct",
-    torch_dtype=torch.bfloat16,
+    "Qwen/Qwen3-14B",
+    dtype=torch.bfloat16,
     low_cpu_mem_usage=True,
     device_map="cpu",
 ).eval()
@@ -159,6 +180,9 @@ model = AutoModelForCausalLM.from_pretrained(
 skip = ("lm_head",) if getattr(model.config, "tie_word_embeddings", True) else ()
 stats = compress_model_vram(model, device="cuda", skip_names=skip)
 print(f"VRAM: {stats['orig_linear_gb']:.2f} GB -> {stats['vram_linear_gb']:.2f} GB (-{stats['savings_pct']:.2f}%)")
+
+# Same 1-liner for Image Diffusion Transformers (e.g. FLUX / Shuttle-3 12B DiT):
+# compress_model_vram(pipe.transformer, device="cuda", skip_names=())
 ```
 
 ---
@@ -193,7 +217,8 @@ madzip/
 ├── notebooks/
 │   └── madzip_colab_gpu_demo.ipynb  # 1-click Google Colab GPU benchmark & 7B/14B LLM demo
 ├── benchmarks/
-│   └── bench_full_model.py      # Reproducible 269 MB SmolLM2-135M full-model benchmark
+│   ├── bench_full_model.py      # Reproducible 269 MB SmolLM2-135M full-model benchmark
+│   └── bench_multidomain.py     # Cross-architecture & multi-modality (LLMs, MoE, VLM, FLUX DiT) benchmark
 ├── tests/
 │   └── test_madzip.py           # Bit-exact unit test suite (6 tests)
 ├── Makefile
