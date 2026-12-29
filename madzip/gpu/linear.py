@@ -26,11 +26,19 @@ except ImportError:
 # Global per-device reusable scratch buffer so layer-by-layer inference never fragments VRAM
 _SCRATCH_POOL: dict[str, "torch.Tensor"] = {}
 
+# Giant linear layers (e.g. 152k-vocab lm_head = 1.45 GiB) are split along out_features
+# into <=128 MiB row chunks so scratch peak stays bounded by standard MLP layer size (~135 MiB).
+CHUNK_TRIGGER_BYTES = 256 * 1024 * 1024
+MAX_SCRATCH_CHUNK_BYTES = 128 * 1024 * 1024
+
 
 def _get_scratch(device: "torch.device", min_numel: int) -> "torch.Tensor":
     key = str(device)
     buf = _SCRATCH_POOL.get(key)
     if buf is None or buf.numel() < min_numel:
+        if buf is not None:
+            _SCRATCH_POOL.pop(key, None)
+            del buf
         buf = torch.empty(min_numel, dtype=torch.int16, device=device)
         _SCRATCH_POOL[key] = buf
     return buf
@@ -38,20 +46,18 @@ def _get_scratch(device: "torch.device", min_numel: int) -> "torch.Tensor":
 
 if HAS_TORCH:
 
-    class MadZipLinear(nn.Module):
-        """Drop-in replacement for nn.Linear storing BF16 weights losslessly in MadZip-GPU24."""
+    class _MadZipChunk(nn.Module):
+        """Single GPU24-compressed weight slice decoded into the shared per-device scratch buffer."""
 
-        def __init__(self, linear: nn.Linear, device: torch.device | str | None = None):
+        def __init__(
+            self,
+            w_u16: np.ndarray,
+            bias: torch.Tensor | None,
+            target_dev: torch.device | str,
+        ):
             super().__init__()
-            self.in_features = linear.in_features
-            self.out_features = linear.out_features
-            self.weight_shape = tuple(linear.weight.shape)
-            target_dev = device if device is not None else linear.weight.device
-
-            w_cpu = linear.weight.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
-            w_u16 = w_cpu.view(torch.int16).numpy().view(np.uint16)
+            self.weight_shape = tuple(w_u16.shape)
             packed: GPU24Packed = encode_gpu24_numpy(w_u16)
-
             self.orig_bytes = packed.orig_bytes
             self.vram_bytes = packed.vram_bytes
 
@@ -63,8 +69,8 @@ if HAS_TORCH:
             self.register_buffer("tile_t2_offsets", torch.from_numpy(packed.tile_t2_offsets).to(target_dev))
             self.register_buffer("codebook", torch.from_numpy(packed.codebook).to(target_dev))
 
-            if linear.bias is not None:
-                self.register_buffer("bias", linear.bias.detach().to(target_dev))
+            if bias is not None:
+                self.register_buffer("bias", bias.detach().to(target_dev))
             else:
                 self.bias = None
 
@@ -82,7 +88,81 @@ if HAS_TORCH:
                 out_buf=scratch,
             )
 
+    class MadZipLinear(nn.Module):
+        """Drop-in replacement for nn.Linear storing BF16 weights losslessly in MadZip-GPU24."""
+
+        def __init__(self, linear: nn.Linear, device: torch.device | str | None = None):
+            super().__init__()
+            self.in_features = linear.in_features
+            self.out_features = linear.out_features
+            self.weight_shape = tuple(linear.weight.shape)
+            target_dev = device if device is not None else linear.weight.device
+
+            w_cpu = linear.weight.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+            w_u16 = w_cpu.view(torch.int16).numpy().view(np.uint16)
+            total_bytes = int(w_u16.size) * 2
+
+            if total_bytes > CHUNK_TRIGGER_BYTES and self.in_features > 0:
+                rows_per_chunk = max(1, MAX_SCRATCH_CHUNK_BYTES // (self.in_features * 2))
+                chunks = []
+                orig_sum = 0
+                vram_sum = 0
+                for r0 in range(0, self.out_features, rows_per_chunk):
+                    r1 = min(self.out_features, r0 + rows_per_chunk)
+                    b_slice = linear.bias.detach()[r0:r1] if linear.bias is not None else None
+                    ch = _MadZipChunk(w_u16[r0:r1], b_slice, target_dev)
+                    orig_sum += ch.orig_bytes
+                    vram_sum += ch.vram_bytes
+                    chunks.append(ch)
+                self._chunks: nn.ModuleList | None = nn.ModuleList(chunks)
+                self.orig_bytes = orig_sum
+                self.vram_bytes = vram_sum
+                self.bias = None
+            else:
+                self._chunks = None
+                packed: GPU24Packed = encode_gpu24_numpy(w_u16)
+                self.orig_bytes = packed.orig_bytes
+                self.vram_bytes = packed.vram_bytes
+
+                self.register_buffer("sm", torch.from_numpy(packed.sm).to(target_dev))
+                self.register_buffer("tier0_packed", torch.from_numpy(packed.tier0_packed).to(target_dev))
+                self.register_buffer("tier1_packed", torch.from_numpy(packed.tier1_packed).to(target_dev))
+                self.register_buffer("tier2_raw", torch.from_numpy(packed.tier2_raw).to(target_dev))
+                self.register_buffer("tile_t1_offsets", torch.from_numpy(packed.tile_t1_offsets).to(target_dev))
+                self.register_buffer("tile_t2_offsets", torch.from_numpy(packed.tile_t2_offsets).to(target_dev))
+                self.register_buffer("codebook", torch.from_numpy(packed.codebook).to(target_dev))
+
+                if linear.bias is not None:
+                    self.register_buffer("bias", linear.bias.detach().to(target_dev))
+                else:
+                    self.bias = None
+
+        def decompress_weight(self) -> torch.Tensor:
+            if self._chunks is not None:
+                return torch.cat([ch.decompress_weight().clone() for ch in self._chunks], dim=0)
+            scratch = _get_scratch(self.sm.device, int(self.sm.numel()))
+            return decompress_gpu24_triton(
+                self.sm,
+                self.tier0_packed,
+                self.tier1_packed,
+                self.tier2_raw,
+                self.tile_t1_offsets,
+                self.tile_t2_offsets,
+                self.codebook,
+                self.weight_shape,
+                out_buf=scratch,
+            )
+
         def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if self._chunks is not None:
+                outs = []
+                for ch in self._chunks:
+                    w = ch.decompress_weight()
+                    if w.dtype != x.dtype:
+                        w = w.to(x.dtype)
+                    b = ch.bias.to(x.dtype) if (ch.bias is not None and ch.bias.dtype != x.dtype) else ch.bias
+                    outs.append(F.linear(x, w, b))
+                return torch.cat(outs, dim=-1)
             w = self.decompress_weight()
             if w.dtype != x.dtype:
                 w = w.to(x.dtype)
@@ -102,6 +182,7 @@ if HAS_TORCH:
         """
         if not HAS_TRITON:
             raise ImportError("Triton is required for GPU inference.")
+        _SCRATCH_POOL.clear()
         total_orig = 0
         total_comp = 0
         replaced = 0
