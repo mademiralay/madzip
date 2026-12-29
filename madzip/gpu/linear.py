@@ -123,13 +123,8 @@ if HAS_TORCH:
                     _walk(child, full)
 
         _walk(model)
-        # Move remaining small non-Linear modules (embeddings, norms, lm_head) to device
-        for name, param in model.named_parameters():
-            if param.device.type == "cpu":
-                param.data = param.data.to(device)
-        for name, buf in model.named_buffers():
-            if buf.device.type == "cpu":
-                buf.data = buf.data.to(device)
+        # Move remaining non-Linear modules (embeddings, norms, rotary buffers, untied/tied lm_head) to device
+        model.to(device)
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
