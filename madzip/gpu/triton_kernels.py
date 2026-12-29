@@ -80,14 +80,6 @@ if HAS_TRITON:
         bf16_bits = ((sm_b & 0x80) << 8) | (exp_val << 7) | (sm_b & 0x7F)
         tl.store(out_ptr + offs, bf16_bits.to(tl.int16), mask=mask)
 
-    @triton.autotune(
-        configs=[
-            triton.Config({}, num_warps=4, num_stages=1),
-            triton.Config({}, num_warps=8, num_stages=1),
-            triton.Config({}, num_warps=8, num_stages=2),
-        ],
-        key=["M", "K"],
-    )
     @triton.jit
     def _madzip_gpu24_gemv_kernel(
         x_ptr,           # *bf16/fp16/fp32 [K]
@@ -294,5 +286,6 @@ def gemv_gpu24_triton(
         HAS_BIAS=has_bias,
         K_ALIGNED=(K % TILE_SIZE == 0),
         BLOCK_SIZE=TILE_SIZE,
+        num_warps=8,
     )
     return y
