@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "madzip"
+version = "0.1.0"
+description = "Zero-Quantization, Bit-Exact Lossless Compression for BF16 LLMs (CPU .safetensors + GPU VRAM)"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+authors = [
+    {name = "Muhammet Ali Demiralay", email = "mademiralay@users.noreply.github.com"}
+]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+gpu = ["torch>=2.2", "triton>=2.2", "safetensors>=0.4"]
+
+[project.scripts]
+madzip = "madzip.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/mademiralay/madzip"
+Repository = "https://github.com/mademiralay/madzip"
+
+[tool.setuptools.packages.find]
+include = ["madzip*"]
+
+[tool.setuptools.package-data]
+madzip = ["libmadzip.so"]

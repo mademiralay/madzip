@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+
+# Compiled shared libraries (built automatically from csrc/ via Makefile or ctypes loader)
+madzip/libmadzip.so
+madzip/libmadzip.dylib
+madzip/madzip.dll
+*.o
+*.so
+
+# Model weights & compressed benchmark outputs
+*.safetensors
+*.mzip
+*.bin
+data/

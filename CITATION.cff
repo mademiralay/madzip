@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+title: "MadZip: Zero-Quantization, Bit-Exact Lossless Compression for BF16 LLMs"
+message: "If you use MadZip in your research, model distribution, or inference pipeline, please cite it as below."
+type: software
+authors:
+  - family-names: Demiralay
+    given-names: Muhammet Ali
+    alias: mademiralay
+repository-code: "https://github.com/mademiralay/madzip"
+url: "https://github.com/mademiralay/madzip"
+license: Apache-2.0
+version: "0.1.0"
+date-released: "2026-12-29"
+keywords:
+  - lossless-compression
+  - bfloat16
+  - large-language-models
+  - safetensors
+  - rANS
+  - triton
+  - vram-compression
+  - zero-quantization
