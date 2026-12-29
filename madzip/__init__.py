@@ -3,7 +3,7 @@
 from ._native import compress_bf16, decompress_bf16, decompress_bf16_into
 from .safetensors_io import inspect_mzip, pack_safetensors, unpack_safetensors
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = [
     "compress_bf16",
     "decompress_bf16",
