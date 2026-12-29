@@ -80,6 +80,14 @@ if HAS_TRITON:
         bf16_bits = ((sm_b & 0x80) << 8) | (exp_val << 7) | (sm_b & 0x7F)
         tl.store(out_ptr + offs, bf16_bits.to(tl.int16), mask=mask)
 
+    @triton.autotune(
+        configs=[
+            triton.Config({}, num_warps=4, num_stages=1),
+            triton.Config({}, num_warps=8, num_stages=1),
+            triton.Config({}, num_warps=8, num_stages=2),
+        ],
+        key=["M", "K"],
+    )
     @triton.jit
     def _madzip_gpu24_gemv_kernel(
         x_ptr,           # *bf16/fp16/fp32 [K]
@@ -97,17 +105,17 @@ if HAS_TRITON:
         N_TOTAL,         # int32 M * K
         NUM_TILES,       # int32 total tiles
         HAS_BIAS: tl.constexpr,
+        K_ALIGNED: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
         """
-        v0.2 Fused MadZip-GPU24 Decompression + GEMV (y = W @ x + bias) for batch=1 decoding.
+        v0.2.1 Fused MadZip-GPU24 Decompression + GEMV (y = W @ x + bias) for batch=1 decoding.
         Works for ANY matrix dimensions (M, K) without format changes or atomic_add:
           - 1 Triton program computes 1 output row by streaming its overlapping 1024-weight tiles.
-          - BF16 weights are reconstructed directly into FP32 registers via (bf16_i32 << 16) bitcast
-            (zero scratch buffer allocation, zero HBM weight write!).
-          - Input vector x[0..K] stays resident in GPU L1/L2 cache across all rows.
-          - Partial products accumulate in a 1D FP32 register vector across K-tiles, with only ONE
-            cross-warp tl.sum reduction at the very end of the row.
+          - Unmasked K_ALIGNED fast path when K % 1024 == 0 (q/k/v/o/gate/up/lm_head in 14B/8B).
+          - Skips the Tier-2 prefix sum & HBM load on the >95% of tiles with zero rare exponents.
+          - Autotunes num_warps (4 vs 8) and pipeline stages for optimal SM occupancy.
+          - Exact IEEE-754 BF16 -> FP32 reconstruction in registers via (bf16_i32 << 16) bitcast.
         """
         row = tl.program_id(axis=0)
         if row >= M:
@@ -128,43 +136,72 @@ if HAS_TRITON:
 
         for tid in range(t_start, t_end):
             offs = tid * BLOCK_SIZE + ar
-            tile_mask = offs < N_TOTAL
-            in_row = (offs >= row_start) & (offs < row_end)
 
-            # 1) Coalesced sign + mantissa & Tier-0 exponent decode (tile-aligned for exact prefix sums)
-            sm_b = tl.load(sm_ptr + offs, mask=tile_mask, other=0).to(tl.int32)
-            t0_byte = tl.load(t0_ptr + (offs >> 2), mask=tile_mask, other=0).to(tl.int32)
-            t0_shift = (offs & 3) * 2
-            t0 = (t0_byte >> t0_shift) & 3
-            exp_val = tl.where(t0 == 0, e0, tl.where(t0 == 1, e1, e2))
+            if K_ALIGNED:
+                sm_b = tl.load(sm_ptr + offs).to(tl.int32)
+                t0_byte = tl.load(t0_ptr + (offs >> 2)).to(tl.int32)
+                t0 = (t0_byte >> ((offs & 3) * 2)) & 3
+                exp_val = tl.where(t0 == 0, e0, tl.where(t0 == 1, e1, e2))
 
-            # 2) Tier-1 secondary exponents (4-bit)
-            is_t1 = (t0 == 3) & tile_mask
-            t1_base = tl.load(t1_off_ptr + tid)
-            t1_idx = t1_base + tl.cumsum(is_t1.to(tl.int32), axis=0) - 1
-            t1_byte = tl.load(t1_ptr + (t1_idx >> 1), mask=is_t1, other=0).to(tl.int32)
-            t1_shift = (t1_idx & 1) * 4
-            t1_code = (t1_byte >> t1_shift) & 15
+                is_t1 = t0 == 3
+                t1_base = tl.load(t1_off_ptr + tid)
+                t1_idx = t1_base + tl.cumsum(is_t1.to(tl.int32), axis=0) - 1
+                t1_byte = tl.load(t1_ptr + (t1_idx >> 1), mask=is_t1, other=0).to(tl.int32)
+                t1_code = (t1_byte >> ((t1_idx & 1) * 4)) & 15
 
-            is_t1_direct = is_t1 & (t1_code < 15)
-            t1_exp = tl.load(cb_ptr + 3 + t1_code, mask=is_t1_direct, other=0).to(tl.int32)
-            exp_val = tl.where(is_t1_direct, t1_exp, exp_val)
+                is_t1_direct = is_t1 & (t1_code < 15)
+                t1_exp = tl.load(cb_ptr + 3 + t1_code, mask=is_t1_direct, other=0).to(tl.int32)
+                exp_val = tl.where(is_t1_direct, t1_exp, exp_val)
 
-            # 3) Rare Tier-2 raw 8-bit exponents (branchless & uniform across warps)
-            is_t2 = is_t1 & (t1_code == 15)
-            t2_base = tl.load(t2_off_ptr + tid)
-            t2_idx = t2_base + tl.cumsum(is_t2.to(tl.int32), axis=0) - 1
-            t2_exp = tl.load(t2_ptr + t2_idx, mask=is_t2, other=0).to(tl.int32)
-            exp_val = tl.where(is_t2, t2_exp, exp_val)
+                t2_base = tl.load(t2_off_ptr + tid)
+                t2_next = tl.load(t2_off_ptr + tl.minimum(tid + 1, NUM_TILES - 1))
+                has_t2 = (tid == NUM_TILES - 1) | (t2_next > t2_base)
+                if has_t2:
+                    is_t2 = is_t1 & (t1_code == 15)
+                    t2_idx = t2_base + tl.cumsum(is_t2.to(tl.int32), axis=0) - 1
+                    t2_exp = tl.load(t2_ptr + t2_idx, mask=is_t2, other=0).to(tl.int32)
+                    exp_val = tl.where(is_t2, t2_exp, exp_val)
 
-            # 4) Exact IEEE-754 BF16 -> FP32 bit construction in registers (single 16-bit shift + bitcast!)
-            bf16_i32 = ((sm_b & 0x80) << 8) | (exp_val << 7) | (sm_b & 0x7F)
-            w_f32 = (bf16_i32 << 16).to(tl.float32, bitcast=True)
+                bf16_i32 = ((sm_b & 0x80) << 8) | (exp_val << 7) | (sm_b & 0x7F)
+                w_f32 = (bf16_i32 << 16).to(tl.float32, bitcast=True)
 
-            # 5) Fused multiply-accumulate directly in registers (x cached in L1/L2)
-            col = offs - row_start
-            x_val = tl.load(x_ptr + col, mask=in_row, other=0.0).to(tl.float32)
-            acc_vec += tl.where(in_row, w_f32 * x_val, 0.0)
+                col = offs - row_start
+                x_val = tl.load(x_ptr + col).to(tl.float32)
+                acc_vec += w_f32 * x_val
+            else:
+                tile_mask = offs < N_TOTAL
+                in_row = (offs >= row_start) & (offs < row_end)
+
+                sm_b = tl.load(sm_ptr + offs, mask=tile_mask, other=0).to(tl.int32)
+                t0_byte = tl.load(t0_ptr + (offs >> 2), mask=tile_mask, other=0).to(tl.int32)
+                t0 = (t0_byte >> ((offs & 3) * 2)) & 3
+                exp_val = tl.where(t0 == 0, e0, tl.where(t0 == 1, e1, e2))
+
+                is_t1 = (t0 == 3) & tile_mask
+                t1_base = tl.load(t1_off_ptr + tid)
+                t1_idx = t1_base + tl.cumsum(is_t1.to(tl.int32), axis=0) - 1
+                t1_byte = tl.load(t1_ptr + (t1_idx >> 1), mask=is_t1, other=0).to(tl.int32)
+                t1_code = (t1_byte >> ((t1_idx & 1) * 4)) & 15
+
+                is_t1_direct = is_t1 & (t1_code < 15)
+                t1_exp = tl.load(cb_ptr + 3 + t1_code, mask=is_t1_direct, other=0).to(tl.int32)
+                exp_val = tl.where(is_t1_direct, t1_exp, exp_val)
+
+                t2_base = tl.load(t2_off_ptr + tid)
+                t2_next = tl.load(t2_off_ptr + tl.minimum(tid + 1, NUM_TILES - 1))
+                has_t2 = (tid == NUM_TILES - 1) | (t2_next > t2_base)
+                if has_t2:
+                    is_t2 = is_t1 & (t1_code == 15)
+                    t2_idx = t2_base + tl.cumsum(is_t2.to(tl.int32), axis=0) - 1
+                    t2_exp = tl.load(t2_ptr + t2_idx, mask=is_t2, other=0).to(tl.int32)
+                    exp_val = tl.where(is_t2, t2_exp, exp_val)
+
+                bf16_i32 = ((sm_b & 0x80) << 8) | (exp_val << 7) | (sm_b & 0x7F)
+                w_f32 = (bf16_i32 << 16).to(tl.float32, bitcast=True)
+
+                col = offs - row_start
+                x_val = tl.load(x_ptr + col, mask=in_row, other=0.0).to(tl.float32)
+                acc_vec += tl.where(in_row, w_f32 * x_val, 0.0)
 
         acc = tl.sum(acc_vec, axis=0)
         if HAS_BIAS:
@@ -225,7 +262,7 @@ def gemv_gpu24_triton(
     bias: "torch.Tensor | None" = None,
 ) -> "torch.Tensor":
     """
-    v0.2 Fused MadZip-GPU24 Decompression + GEMV: computes y = W @ x_1d (+ bias) directly in registers
+    v0.2.1 Fused MadZip-GPU24 Decompression + GEMV: computes y = W @ x_1d (+ bias) directly in registers
     with zero scratch buffer allocation and zero HBM weight write.
     x_1d: contiguous 1D CUDA tensor of length K (= shape[1]).
     Returns: 1D CUDA tensor of length M (= shape[0]) with dtype == x_1d.dtype.
@@ -255,7 +292,7 @@ def gemv_gpu24_triton(
         numel,
         num_tiles,
         HAS_BIAS=has_bias,
+        K_ALIGNED=(K % TILE_SIZE == 0),
         BLOCK_SIZE=TILE_SIZE,
-        num_warps=4,
     )
     return y
