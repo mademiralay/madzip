@@ -186,6 +186,22 @@ madzip/
 
 ---
 
+## Honest Status, Related Work & Roadmap
+
+MadZip sits in an active 2025–2026 research area alongside **IBM ZipNN** (CPU byte-split + Huffman/Zstd, ~33.3–33.7%), **Brevis** (program-synthesis checkpoint archives, ~33.93%), **DFloat11** (GPU Huffman ~30% VRAM savings), and **ZipServ / Cloudflare Unweight** (fused decompression-GEMM).
+
+**What is verified today (v0.1.0):**
+- **CPU `.safetensors` engine (`madzip`)**: Verified bit-exact (`SHA-256`) on real HuggingFace models (`SmolLM2-135M`, `Qwen2.5-0.5B`), achieving **34.09%–34.28%** savings (~10.52 bits/weight, within ~0.2% of the BF16 Shannon limit) and **0.9–1.7 GB/s** 4-core RAM decode.
+- **GPU VRAM codec (`MadZip-GPU24`)**: Verified bit-exact via CPU reference mirror across all 210 2D linear layers of `SmolLM2-135M` (**29.88%** lossless VRAM reduction, 11.22 bits/weight).
+
+**Known limitations & v0.2 roadmap:**
+- **Two-pass GPU decode (v0.1)**: `MadZipLinear` currently decompresses one layer into a shared scratch buffer before `F.linear`. This enables fitting oversized BF16 models on a single GPU (e.g., 7B–8B on a 16 GB RTX 4060 Ti / T4, or 14B on a 24 GB L4) without quantization or CPU offloading, but is slower than raw BF16 when the uncompressed model already fits in VRAM. **v0.2 target**: fused Triton decompression-GEMM kernel to eliminate HBM scratch traffic.
+- **Live GPU benchmark pending**: Triton kernel throughput (GB/s & tok/s) will be added to this README right after live NVIDIA L4 / RTX 4060 Ti (`sm_89`) validation runs.
+- **Data types**: Currently specialized for `BF16` tensors (other dtypes such as `F32`/`FP16` are stored verbatim with zero loss); `FP8` and `FP16` codecs are planned.
+- **Ecosystem hooks**: Direct `transformers` / `vLLM` / `huggingface_hub` streaming loader integration.
+
+---
+
 ## Citation
 
 If you use **MadZip** in your work, please cite it using [`CITATION.cff`](CITATION.cff) or:
