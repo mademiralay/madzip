@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 
 from .format import GPU24Packed, encode_gpu24_numpy
-from .triton_kernels import HAS_TRITON, decompress_gpu24_triton
+from .triton_kernels import HAS_TRITON, decompress_gpu24_triton, gemv_gpu24_triton
 
 try:
     import torch
@@ -23,7 +23,7 @@ except ImportError:
     HAS_TORCH = False
 
 
-# Global per-device reusable scratch buffer so layer-by-layer inference never fragments VRAM
+# Global per-device reusable scratch buffer so prefill/large-batch inference never fragments VRAM
 _SCRATCH_POOL: dict[str, "torch.Tensor"] = {}
 
 # Giant linear layers (e.g. 152k-vocab lm_head = 1.45 GiB) are split along out_features
@@ -47,7 +47,7 @@ def _get_scratch(device: "torch.device", min_numel: int) -> "torch.Tensor":
 if HAS_TORCH:
 
     class _MadZipChunk(nn.Module):
-        """Single GPU24-compressed weight slice decoded into the shared per-device scratch buffer."""
+        """Single GPU24-compressed weight slice decoded into scratch (prefill) or fused GEMV (decode)."""
 
         def __init__(
             self,
@@ -56,7 +56,7 @@ if HAS_TORCH:
             target_dev: torch.device | str,
         ):
             super().__init__()
-            self.weight_shape = tuple(w_u16.shape)
+            self.weight_shape = (int(w_u16.shape[0]), int(w_u16.shape[1]))
             packed: GPU24Packed = encode_gpu24_numpy(w_u16)
             self.orig_bytes = packed.orig_bytes
             self.vram_bytes = packed.vram_bytes
@@ -88,14 +88,34 @@ if HAS_TORCH:
                 out_buf=scratch,
             )
 
+        def gemv(self, x_1d: torch.Tensor) -> torch.Tensor:
+            return gemv_gpu24_triton(
+                x_1d,
+                self.sm,
+                self.tier0_packed,
+                self.tier1_packed,
+                self.tier2_raw,
+                self.tile_t1_offsets,
+                self.tile_t2_offsets,
+                self.codebook,
+                self.weight_shape,
+                bias=self.bias,
+            )
+
     class MadZipLinear(nn.Module):
         """Drop-in replacement for nn.Linear storing BF16 weights losslessly in MadZip-GPU24."""
 
-        def __init__(self, linear: nn.Linear, device: torch.device | str | None = None):
+        def __init__(
+            self,
+            linear: nn.Linear,
+            device: torch.device | str | None = None,
+            use_fused_gemv: bool = True,
+        ):
             super().__init__()
             self.in_features = linear.in_features
             self.out_features = linear.out_features
-            self.weight_shape = tuple(linear.weight.shape)
+            self.weight_shape = (int(linear.weight.shape[0]), int(linear.weight.shape[1]))
+            self.use_fused_gemv = use_fused_gemv
             target_dev = device if device is not None else linear.weight.device
 
             w_cpu = linear.weight.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
@@ -154,6 +174,27 @@ if HAS_TORCH:
             )
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
+            # v0.2 Fast Path: Fused register-only decompression + GEMV for batch=1 token decoding
+            if self.use_fused_gemv and x.numel() == self.in_features:
+                x_1d = x.reshape(self.in_features).contiguous()
+                if self._chunks is not None:
+                    y_1d = torch.cat([ch.gemv(x_1d) for ch in self._chunks], dim=0)
+                else:
+                    y_1d = gemv_gpu24_triton(
+                        x_1d,
+                        self.sm,
+                        self.tier0_packed,
+                        self.tier1_packed,
+                        self.tier2_raw,
+                        self.tile_t1_offsets,
+                        self.tile_t2_offsets,
+                        self.codebook,
+                        self.weight_shape,
+                        bias=self.bias,
+                    )
+                return y_1d.reshape(*x.shape[:-1], self.out_features)
+
+            # Prefill / multi-token batch path: decompress into shared scratch & run Tensor Core GEMM
             if self._chunks is not None:
                 outs = []
                 for ch in self._chunks:

@@ -138,6 +138,83 @@ class TestMadZipGPU24(unittest.TestCase):
                     f"C++ vs NumPy mismatch in {field} at n={n}",
                 )
 
+    def test_gpu24_fused_gemv_tile_math_exact(self):
+        """Mirror exact _madzip_gpu24_gemv_kernel tile loop on CPU for non-1024-aligned K shapes."""
+        from madzip.gpu.format import TILE_SIZE
+
+        rng = np.random.default_rng(2026)
+        for M, K in ((7, 17), (9, 576), (5, 1024), (6, 1536), (4, 2500)):
+            w_u16 = _make_fake_bf16_weights(M * K, seed=M * 100 + K).reshape(M, K)
+            # Inject rare exponents across boundaries to stress Tier-2 skip logic
+            if M * K >= 1050:
+                for idx in range(30):
+                    r = (1010 + idx) // K
+                    c = (1010 + idx) % K
+                    w_u16[r, c] = np.uint16((((idx * 7) & 0xFF) << 7) | (idx & 0x7F))
+            packed = encode_gpu24_numpy(w_u16)
+            x_f32 = rng.normal(0.0, 1.0, size=K).astype(np.float32)
+            bias_f32 = rng.normal(0.0, 0.1, size=M).astype(np.float32)
+
+            # Reference exact BF16 -> FP32 matvec
+            w_f32_ref = (w_u16.astype(np.uint32) << 16).view(np.float32)
+            y_ref = w_f32_ref @ x_f32 + bias_f32
+
+            # Mirror _madzip_gpu24_gemv_kernel line-for-line
+            cb = packed.codebook.astype(np.int32)
+            num_tiles = len(packed.tile_t2_offsets)
+            n_total = M * K
+            ar = np.arange(TILE_SIZE, dtype=np.int32)
+            y_out = np.empty(M, dtype=np.float32)
+
+            for row in range(M):
+                row_start = row * K
+                row_end = row_start + K
+                t_start = row_start // TILE_SIZE
+                t_end = (row_end + TILE_SIZE - 1) // TILE_SIZE
+                acc_vec = np.zeros(TILE_SIZE, dtype=np.float32)
+
+                for tid in range(t_start, t_end):
+                    offs = tid * TILE_SIZE + ar
+                    tile_mask = offs < n_total
+                    in_row = (offs >= row_start) & (offs < row_end)
+                    safe_offs = np.where(tile_mask, offs, 0)
+
+                    sm_b = np.where(tile_mask, packed.sm[safe_offs].astype(np.int32), 0)
+                    t0_byte = np.where(tile_mask, packed.tier0_packed[safe_offs >> 2].astype(np.int32), 0)
+                    t0 = (t0_byte >> ((offs & 3) * 2)) & 3
+                    exp_val = np.where(t0 == 0, cb[0], np.where(t0 == 1, cb[1], cb[2]))
+
+                    is_t1 = (t0 == 3) & tile_mask
+                    t1_base = int(packed.tile_t1_offsets[tid])
+                    t1_idx = t1_base + np.cumsum(is_t1.astype(np.int32)) - 1
+                    safe_t1 = np.where(is_t1, t1_idx, 0)
+                    t1_byte = np.where(is_t1, packed.tier1_packed[safe_t1 >> 1].astype(np.int32), 0)
+                    t1_code = (t1_byte >> ((safe_t1 & 1) * 4)) & 15
+
+                    is_t1_direct = is_t1 & (t1_code < 15)
+                    t1_exp = np.where(is_t1_direct, cb[3 + np.where(is_t1_direct, t1_code, 0)], 0)
+                    exp_val = np.where(is_t1_direct, t1_exp, exp_val)
+
+                    t2_base = int(packed.tile_t2_offsets[tid])
+                    t2_next = int(packed.tile_t2_offsets[min(tid + 1, num_tiles - 1)])
+                    if (tid == num_tiles - 1) or (t2_next > t2_base):
+                        is_t2 = is_t1 & (t1_code == 15)
+                        t2_idx = t2_base + np.cumsum(is_t2.astype(np.int32)) - 1
+                        safe_t2 = np.where(is_t2, t2_idx, 0)
+                        t2_exp = np.where(is_t2, packed.tier2_raw[safe_t2].astype(np.int32), 0)
+                        exp_val = np.where(is_t2, t2_exp, exp_val)
+
+                    bf16_u32 = (((sm_b & 0x80) << 8) | (exp_val << 7) | (sm_b & 0x7F)).astype(np.uint32)
+                    w_f32 = (bf16_u32 << 16).view(np.float32)
+
+                    col = np.where(in_row, offs - row_start, 0)
+                    x_val = np.where(in_row, x_f32[col], 0.0)
+                    acc_vec += np.where(in_row, w_f32 * x_val, 0.0)
+
+                y_out[row] = float(np.sum(acc_vec)) + bias_f32[row]
+
+            np.testing.assert_allclose(y_out, y_ref, rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
