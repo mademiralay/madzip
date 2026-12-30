@@ -99,14 +99,15 @@ Verified end-to-end on Google Colab **NVIDIA L4 (22.0 GB VRAM, `sm_89`, PyTorch 
 Reproduce every number above in 1 click on Google Colab (L4 or T4):  
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mademiralay/madzip/blob/main/notebooks/madzip_colab_gpu_demo.ipynb)
 
-### 4. Cross-Architecture & Multi-Modality Proof (9 Models, 6 Vendors, 5 Modalities — `0` Bit Errors)
+### 4. Cross-Architecture & Multi-Modality Proof (10 Models, 6 Vendors, 5 Modalities — `0` Bit Errors)
 
-MadZip operates directly at the IEEE-754 `BF16` bit level and is **100% architecture-agnostic**. Verified bit-exact (`SHA-256` on `.safetensors` disk archive + bit-exact `MadZip-GPU24` roundtrip across Linear layers) via [`benchmarks/bench_multidomain.py`](benchmarks/bench_multidomain.py):
+MadZip operates directly at the IEEE-754 `BF16` bit level and is **100% architecture-agnostic**. Verified bit-exact (`SHA-256` on `.safetensors` disk archive + bit-exact `MadZip-GPU24` roundtrip across Linear/Expert tensors) via [`benchmarks/bench_multidomain.py`](benchmarks/bench_multidomain.py):
 
 | Model | Family / Vendor | Modality | Original | `.mzip` (`fast`) | Disk Savings | GPU24 VRAM | GPU24 bpw | Bit Errors |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
 | `microsoft/Phi-4-mini-instruct` *(2/2)* | Microsoft | Dense LLM | 2,640 MiB | **1,734 MiB** | **-34.34%** | **-30.69%** | 11.090 | **0** |
 | `unsloth/Llama-3.2-1B-Instruct` | Meta | Dense LLM | 2,357 MiB | **1,549 MiB** | **-34.30%** | **-30.25%** | 11.159 | **0** |
+| **`Qwen/Qwen4-35B-A3B`** *(MoE 15/33)* | Alibaba (Qwen4) | **35B MoE (3B active)** | 3,072 MiB | **2,019 MiB** | **-34.28%** | **-30.67%** | 11.093 | **0** |
 | `unsloth/gemma-3-1b-it` | Google | Dense LLM | 1,907 MiB | **1,255 MiB** | **-34.21%** | **-30.36%** | 11.142 | **0** |
 | `deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B` | DeepSeek | Reasoning LLM | 3,390 MiB | **2,231 MiB** | **-34.18%** | **-30.22%** | 11.164 | **0** |
 | `Qwen/Qwen3-0.6B` | Alibaba | Dense LLM | 1,434 MiB | **944 MiB** | **-34.17%** | **-29.87%** | 11.221 | **0** |
@@ -115,7 +116,7 @@ MadZip operates directly at the IEEE-754 `BF16` bit level and is **100% architec
 | `shuttleai/shuttle-3-diffusion` *(DiT 3/3)* | FLUX 12B DiT | **Image Diffusion** | 3,691 MiB | **2,434 MiB** | **-34.07%** | **-28.91%** | 11.374 | **0** |
 | `HuggingFaceTB/SmolVLM-256M-Instruct` | Hugging Face | **Vision-Language** | 489 MiB | **323 MiB** | **-34.01%** | **-30.23%** | 11.163 | **0** |
 
-> Across **every** tested BF16 architecture — Dense LLMs, Reasoning LLMs, 30B MoE (1,052 expert `nn.Linear` layers per shard), Vision-Language Models, Embeddings, and 12B FLUX Image Diffusion Transformers — MadZip delivers **34.0%–34.3% lossless disk savings** and **28.9%–30.7% lossless GPU VRAM savings** with **zero bit errors**.
+> On **`Qwen/Qwen4-35B-A3B`** (`3,072 MiB` pure 256-expert MoE shard), `madzip fast` beats `zstd -3 -T4` (`-21.68%`, `2,406 MiB`) by **+12.60 percentage points** (`387 MiB` smaller on a single shard; shrinks the full `105.8 GB` BF16 model to `~73.4 GB`, fitting on a single `80 GB` H100/A100 GPU with `0` bit loss). Across all **10 tested BF16 architectures**, MadZip delivers **34.0%–34.3% lossless disk savings** and **28.9%–30.7% lossless GPU VRAM savings** with **zero bit errors**.
 
 ---
 

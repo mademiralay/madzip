@@ -42,6 +42,7 @@ TARGETS = [
     ("Phi-4-Mini (shard 2/2)", "microsoft/Phi-4-mini-instruct", "model-00002-of-00002.safetensors", "LLM (Microsoft)"),
     ("DeepSeek-R1-Distill-1.5B", "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", "model.safetensors", "Reasoning LLM"),
     ("Qwen3-30B-A3B MoE (1/16)", "Qwen/Qwen3-30B-A3B", "model-00001-of-00016.safetensors", "MoE 30B LLM"),
+    ("Qwen4-35B-A3B MoE (15/33)", "Qwen/Qwen4-35B-A3B", "model-00015-of-00033.safetensors", "MoE 35B LLM"),
     (
         "FLUX / Shuttle-3 DiT (3/3)",
         "shuttleai/shuttle-3-diffusion",
