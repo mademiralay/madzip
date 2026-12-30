@@ -4,6 +4,8 @@
 //   1. madzip_gpu224_decompress_kernel : bit-exact GPU224 (2+2+4+8) -> BF16 tensor
 //   2. madzip_gpu224_gemv_kernel       : fused GPU224 warp-__popc + uint4 + shared-x GEMV (any M, K)
 //   3. madzip_gpu24_gemv_kernel        : fused GPU24  warp-__popc + uint4 + shared-x GEMV (K % 1024 == 0)
+//   4. madzip_gpu12_decompress_kernel  : bit-exact GPU12  (12-bit Nibble speed mode) -> BF16 tensor
+//   5. madzip_gpu12_gemv_kernel        : branchless GPU12 speed GEMV (zero prefix sum on >95% tiles)
 //
 // Design principles (beats Triton v0.2 tl.cumsum bottleneck):
 //   - Zero shared-memory Blelloch scan: SWAR (t0 & (t0 >> 1)) & 0x55555555u + hardware __popc()

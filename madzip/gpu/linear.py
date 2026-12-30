@@ -1,9 +1,11 @@
 """
 Drop-in PyTorch nn.Module for Zero-Quantization Lossless VRAM Inference: MadZipLinear.
 
-Supports both MadZip v0.3 (`gpu224`, row-aligned 2+2+4+8, ~32.0-32.7% VRAM reduction)
-and v0.2 (`gpu24`, 2+4+8, ~29-31% VRAM reduction), with automatic selection of the native
-CUDA C++ warp-__popc kernel backend and seamless Triton fallback.
+Supports the full MadZip v0.3 3-tier Pareto codec suite:
+  - `gpu12`  (Speed Mode, branchless 12-bit Nibble, ~24.7-24.8% VRAM reduction, zero prefix-sum hot path)
+  - `gpu24`  (Balanced, 2+4+8, ~29-31% VRAM reduction)
+  - `gpu224` (Compact, row-aligned 2+2+4+8, ~31.6-32.7% VRAM reduction)
+with automatic native CUDA C++ warp-__popc backend selection and seamless Triton fallback.
 """
 
 from __future__ import annotations
