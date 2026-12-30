@@ -216,5 +216,234 @@ class TestMadZipGPU24(unittest.TestCase):
             np.testing.assert_allclose(y_out, y_ref, rtol=1e-5, atol=1e-5)
 
 
+class TestMadZipGPU224(unittest.TestCase):
+    def test_gpu224_edge_shapes_and_rare_exponents(self):
+        from madzip.gpu import decode_gpu224_numpy, encode_gpu224_numpy
+
+        shapes = [
+            (1, 1),
+            (1, 3),
+            (1, 15),
+            (1, 16),
+            (1, 17),
+            (7, 17),
+            (3, 511),
+            (3, 512),
+            (3, 513),
+            (4, 1023),
+            (4, 1024),
+            (4, 1025),
+            (5, 1536),
+            (9, 576),
+            (6, 2500),
+            (128, 512),
+        ]
+        for rows, cols in shapes:
+            w = _make_fake_bf16_weights(rows * cols, seed=rows * 97 + cols).reshape(rows, cols)
+            # Inject 35 distinct exponents to force Tier-1, Tier-2, AND Tier-3 escapes
+            flat = w.ravel()
+            for k in range(min(35, flat.size)):
+                flat[k] = np.uint16((((k * 7) & 0xFF) << 7) | (k & 0x7F) | ((k & 1) << 15))
+            packed = encode_gpu224_numpy(w)
+            rest = decode_gpu224_numpy(packed)
+            self.assertTrue(np.array_equal(rest, w), f"GPU224 mismatch at shape={(rows, cols)}")
+
+        # Single-exponent constant matrix (zero escapes anywhere)
+        w_const = np.full((64, 64), 0x3F80, dtype=np.uint16)
+        p_const = encode_gpu224_numpy(w_const)
+        self.assertEqual(int(p_const.tile_t1_offsets[-1]), 0)
+        self.assertTrue(np.array_equal(decode_gpu224_numpy(p_const), w_const))
+
+        # Verify >31.5% VRAM savings on realistic neural weight matrix (beats GPU24 ~30.5%)
+        w_big = _make_fake_bf16_weights(256 * 1024, seed=42).reshape(256, 1024)
+        p_big = encode_gpu224_numpy(w_big)
+        self.assertTrue(np.array_equal(decode_gpu224_numpy(p_big), w_big))
+        self.assertGreater(p_big.savings_pct, 31.5)
+
+    def test_gpu224_cpp_matches_numpy_byte_for_byte(self):
+        from madzip.gpu.format224 import _encode_gpu224_pure_numpy, encode_gpu224_numpy
+
+        for rows, cols in ((1, 1), (1, 17), (7, 17), (5, 1024), (6, 1536), (128, 768)):
+            w = _make_fake_bf16_weights(rows * cols, seed=rows * 31 + cols).reshape(rows, cols)
+            flat = w.ravel()
+            for k in range(min(35, flat.size)):
+                flat[k] = np.uint16((((k * 7) & 0xFF) << 7) | (k & 0x7F) | ((k & 1) << 15))
+            c_pack = encode_gpu224_numpy(w)
+            p_pack = _encode_gpu224_pure_numpy(w, w.shape)
+            for field in (
+                "codebook",
+                "sm",
+                "tier0_packed",
+                "tier1_packed",
+                "tier2_packed",
+                "tier3_raw",
+                "tile_t1_offsets",
+                "tile_t2_offsets",
+                "tile_t3_offsets",
+            ):
+                self.assertTrue(
+                    np.array_equal(getattr(c_pack, field), getattr(p_pack, field)),
+                    f"GPU224 C++ vs NumPy mismatch in {field} at {(rows, cols)}",
+                )
+
+    def test_gpu224_cuda_warp_swar_funnelshift_mirror_exact(self):
+        """
+        Mirror the EXACT CUDA C++ madzip_gpu224_gemv_kernel bit arithmetic on CPU:
+          - 16-weight uint4 sm / uint32 t0 lane chunks
+          - SWAR (t0 & (t0 >> 1)) & 0x55555555 popcount + warp prefix sum
+          - 32-bit aligned __funnelshift_r(w0, w1, bit_off) for Tier-1 extraction
+          - SWAR popcount + warp prefix sum for Tier-2 and rare Tier-3 escapes
+          - Direct BF16 -> FP32 bit assembly + dual accumulator FMA
+        """
+        from madzip.gpu import encode_gpu224_numpy
+
+        rng = np.random.default_rng(2026)
+        for M, K in ((7, 17), (9, 576), (5, 1024), (6, 1536), (4, 2500), (5, 3584)):
+            w_u16 = _make_fake_bf16_weights(M * K, seed=M * 101 + K).reshape(M, K)
+            # Inject rare Tier-3 exponents in both sub=0 and sub=1 tiles + tail tiles
+            for idx in range(min(35, K)):
+                w_u16[0, idx] = np.uint16((((idx * 7) & 0xFF) << 7) | (idx & 0x7F))
+            if K > 1030:
+                for idx in range(30):
+                    w_u16[M - 1, 1010 + idx] = np.uint16((((idx * 9) & 0xFF) << 7) | (idx & 0x7F))
+
+            packed = encode_gpu224_numpy(w_u16)
+            x_f32 = rng.normal(0.0, 1.0, size=K).astype(np.float32)
+            bias_f32 = rng.normal(0.0, 0.1, size=M).astype(np.float32)
+
+            w_f32_ref = (w_u16.astype(np.uint32) << 16).view(np.float32)
+            y_ref = w_f32_ref @ x_f32 + bias_f32
+
+            cb23 = [int(c) << 23 for c in packed.codebook]
+            t1_u32 = np.frombuffer(packed.tier1_packed.tobytes(), dtype="<u4")
+            sm_u32 = np.frombuffer(packed.sm.tobytes(), dtype="<u4")
+            t0_u32 = np.frombuffer(packed.tier0_packed.tobytes(), dtype="<u4")
+            t2_bytes = packed.tier2_packed
+            t3_bytes = packed.tier3_raw
+
+            y_out = np.empty(M, dtype=np.float32)
+            for row in range(M):
+                acc0, acc1 = np.float32(0.0), np.float32(0.0)
+                sm_row_u32 = row * (packed.cols_pad >> 2)
+                t0_row_u32 = row * (packed.cols_pad >> 4)
+
+                for t in range(packed.tiles_per_row):
+                    tile_k0 = t * 1024
+                    tid = row * packed.tiles_per_row + t
+                    tile_pad_len = min(1024, packed.cols_pad - tile_k0)
+                    tile_real_len = max(0, min(1024, K - tile_k0))
+
+                    sub_t1_base = int(packed.tile_t1_offsets[tid])
+                    has_t1 = int(packed.tile_t1_offsets[tid + 1]) > sub_t1_base
+                    sub_t2_base = int(packed.tile_t2_offsets[tid])
+                    has_t2 = int(packed.tile_t2_offsets[tid + 1]) > sub_t2_base
+                    sub_t3_base = int(packed.tile_t3_offsets[tid])
+                    has_t3 = int(packed.tile_t3_offsets[tid + 1]) > sub_t3_base
+
+                    for sub in range(2):
+                        sub_k = sub * 512
+                        if sub_k >= tile_pad_len:
+                            break
+                        # Emulate all 32 lanes in warp simultaneously
+                        lane_t0 = [0] * 32
+                        lane_t1_cnt = [0] * 32
+                        lane_active = [False] * 32
+                        for lane in range(32):
+                            local_k = sub_k + (lane << 4)
+                            if local_k < tile_pad_len:
+                                lane_active[lane] = True
+                                t0w = int(t0_u32[t0_row_u32 + ((tile_k0 + local_k) >> 4)])
+                                lane_t0[lane] = t0w
+                                t1_mask = (t0w & (t0w >> 1)) & 0x55555555
+                                lane_t1_cnt[lane] = t1_mask.bit_count()
+
+                        lane_t1_stream = [0] * 32
+                        if has_t1:
+                            running = 0
+                            for lane in range(32):
+                                pos = sub_t1_base + running
+                                cnt = lane_t1_cnt[lane]
+                                running += cnt
+                                if cnt > 0:
+                                    idx_w = pos >> 4
+                                    bit_off = (pos & 15) << 1
+                                    w0 = int(t1_u32[idx_w])
+                                    w1 = int(t1_u32[idx_w + 1])
+                                    combined = ((w1 << 32) | w0) >> bit_off
+                                    mask = 0xFFFFFFFF >> (32 - (cnt << 1))
+                                    lane_t1_stream[lane] = combined & mask
+                            sub_t1_base += running
+
+                        lane_p2 = [0] * 32
+                        lane_p3 = [0] * 32
+                        if has_t2:
+                            lane_t2_cnt = [
+                                ((lane_t1_stream[l] & (lane_t1_stream[l] >> 1)) & 0x55555555).bit_count()
+                                for l in range(32)
+                            ]
+                            running2 = 0
+                            for lane in range(32):
+                                lane_p2[lane] = sub_t2_base + running2
+                                running2 += lane_t2_cnt[lane]
+                            sub_t2_base += running2
+
+                            if has_t3:
+                                running3 = 0
+                                for lane in range(32):
+                                    c3 = 0
+                                    for q in range(lane_t2_cnt[lane]):
+                                        idx2 = lane_p2[lane] + q
+                                        c2 = (int(t2_bytes[idx2 >> 1]) >> ((idx2 & 1) << 2)) & 15
+                                        if c2 == 15:
+                                            c3 += 1
+                                    lane_p3[lane] = sub_t3_base + running3
+                                    running3 += c3
+                                sub_t3_base += running3
+
+                        for lane in range(32):
+                            if not lane_active[lane]:
+                                continue
+                            local_k = sub_k + (lane << 4)
+                            t0w = lane_t0[lane]
+                            t1s = lane_t1_stream[lane]
+                            p2 = lane_p2[lane]
+                            p3 = lane_p3[lane]
+                            sm_base = sm_row_u32 + ((tile_k0 + local_k) >> 2)
+                            for widx in range(4):
+                                sw = int(sm_u32[sm_base + widx])
+                                for b in range(4):
+                                    j = (widx << 2) + b
+                                    if local_k + j >= tile_real_len:
+                                        continue
+                                    sm_b = (sw >> (b << 3)) & 0xFF
+                                    c0 = (t0w >> (j << 1)) & 3
+                                    if c0 < 3:
+                                        exp23 = cb23[c0]
+                                    else:
+                                        c1 = t1s & 3
+                                        t1s >>= 2
+                                        if c1 < 3:
+                                            exp23 = cb23[3 + c1]
+                                        else:
+                                            c2 = (int(t2_bytes[p2 >> 1]) >> ((p2 & 1) << 2)) & 15
+                                            p2 += 1
+                                            if has_t3 and c2 == 15:
+                                                exp23 = int(t3_bytes[p3]) << 23
+                                                p3 += 1
+                                            else:
+                                                exp23 = cb23[6 + c2]
+                                    f32_bits = np.uint32(((sm_b & 0x80) << 24) | exp23 | ((sm_b & 0x7F) << 16))
+                                    wf = f32_bits.view(np.float32)
+                                    xv = x_f32[tile_k0 + local_k + j]
+                                    if b & 1:
+                                        acc1 = np.float32(acc1 + wf * xv)
+                                    else:
+                                        acc0 = np.float32(acc0 + wf * xv)
+
+                y_out[row] = np.float32(acc0 + acc1 + bias_f32[row])
+
+            np.testing.assert_allclose(y_out, y_ref, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

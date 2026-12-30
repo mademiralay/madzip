@@ -289,3 +289,261 @@ def gemv_gpu24_triton(
         num_warps=8,
     )
     return y
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _madzip_gpu224_decode_kernel(
+        sm_ptr,          # *uint8 [rows * cols_pad]
+        t0_ptr,          # *uint8 [rows * (cols_pad // 4)]
+        t1_ptr,          # *uint8 [padded]
+        t2_ptr,          # *uint8 [padded]
+        t3_ptr,          # *uint8 [padded]
+        t1_off_ptr,      # *int32 [num_tiles + 1]
+        t2_off_ptr,      # *int32 [num_tiles + 1]
+        t3_off_ptr,      # *int32 [num_tiles + 1]
+        cb_ptr,          # *uint8 [21]
+        out_ptr,         # *int16 [rows * cols]
+        ROWS,
+        COLS,
+        COLS_PAD,
+        TILES_PER_ROW,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        tid = tl.program_id(axis=0)
+        row = tid // TILES_PER_ROW
+        t = tid - row * TILES_PER_ROW
+        k0 = t * BLOCK_SIZE
+        ar = tl.arange(0, BLOCK_SIZE)
+        col = k0 + ar
+        mask = col < COLS
+
+        sm_off = row * COLS_PAD + col
+        t0_off = row * (COLS_PAD >> 2) + (col >> 2)
+
+        sm_b = tl.load(sm_ptr + sm_off, mask=mask, other=0).to(tl.int32)
+        t0_byte = tl.load(t0_ptr + t0_off, mask=mask, other=0).to(tl.int32)
+        t0 = (t0_byte >> ((col & 3) * 2)) & 3
+
+        e0 = tl.load(cb_ptr + 0).to(tl.int32)
+        e1 = tl.load(cb_ptr + 1).to(tl.int32)
+        e2 = tl.load(cb_ptr + 2).to(tl.int32)
+        exp_val = tl.where(t0 == 0, e0, tl.where(t0 == 1, e1, e2))
+
+        t1_base = tl.load(t1_off_ptr + tid)
+        t1_end = tl.load(t1_off_ptr + tid + 1)
+        if t1_end > t1_base:
+            is_t1 = (t0 == 3) & mask
+            t1_idx = t1_base + tl.cumsum(is_t1.to(tl.int32), axis=0) - 1
+            t1_byte = tl.load(t1_ptr + (t1_idx >> 2), mask=is_t1, other=0).to(tl.int32)
+            t1_code = (t1_byte >> ((t1_idx & 3) * 2)) & 3
+
+            e3 = tl.load(cb_ptr + 3).to(tl.int32)
+            e4 = tl.load(cb_ptr + 4).to(tl.int32)
+            e5 = tl.load(cb_ptr + 5).to(tl.int32)
+            t1_exp = tl.where(t1_code == 0, e3, tl.where(t1_code == 1, e4, e5))
+            exp_val = tl.where(is_t1 & (t1_code < 3), t1_exp, exp_val)
+
+            t2_base = tl.load(t2_off_ptr + tid)
+            t2_end = tl.load(t2_off_ptr + tid + 1)
+            if t2_end > t2_base:
+                is_t2 = is_t1 & (t1_code == 3)
+                t2_idx = t2_base + tl.cumsum(is_t2.to(tl.int32), axis=0) - 1
+                t2_byte = tl.load(t2_ptr + (t2_idx >> 1), mask=is_t2, other=0).to(tl.int32)
+                t2_code = (t2_byte >> ((t2_idx & 1) * 4)) & 15
+
+                is_t2_direct = is_t2 & (t2_code < 15)
+                t2_exp = tl.load(cb_ptr + 6 + t2_code, mask=is_t2_direct, other=0).to(tl.int32)
+                exp_val = tl.where(is_t2_direct, t2_exp, exp_val)
+
+                t3_base = tl.load(t3_off_ptr + tid)
+                t3_end = tl.load(t3_off_ptr + tid + 1)
+                if t3_end > t3_base:
+                    is_t3 = is_t2 & (t2_code == 15)
+                    t3_idx = t3_base + tl.cumsum(is_t3.to(tl.int32), axis=0) - 1
+                    t3_exp = tl.load(t3_ptr + t3_idx, mask=is_t3, other=0).to(tl.int32)
+                    exp_val = tl.where(is_t3, t3_exp, exp_val)
+
+        bf16_bits = ((sm_b & 0x80) << 8) | (exp_val << 7) | (sm_b & 0x7F)
+        tl.store(out_ptr + row * COLS + col, bf16_bits.to(tl.int16), mask=mask)
+
+    @triton.jit
+    def _madzip_gpu224_gemv_kernel(
+        x_ptr,
+        sm_ptr,
+        t0_ptr,
+        t1_ptr,
+        t2_ptr,
+        t3_ptr,
+        t1_off_ptr,
+        t2_off_ptr,
+        t3_off_ptr,
+        cb_ptr,
+        bias_ptr,
+        y_ptr,
+        M,
+        K,
+        COLS_PAD,
+        TILES_PER_ROW,
+        HAS_BIAS: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        row = tl.program_id(axis=0)
+        if row >= M:
+            return
+
+        e0 = tl.load(cb_ptr + 0).to(tl.int32)
+        e1 = tl.load(cb_ptr + 1).to(tl.int32)
+        e2 = tl.load(cb_ptr + 2).to(tl.int32)
+        e3 = tl.load(cb_ptr + 3).to(tl.int32)
+        e4 = tl.load(cb_ptr + 4).to(tl.int32)
+        e5 = tl.load(cb_ptr + 5).to(tl.int32)
+
+        ar = tl.arange(0, BLOCK_SIZE)
+        acc_vec = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+        sm_row_base = row * COLS_PAD
+        t0_row_base = row * (COLS_PAD >> 2)
+
+        for t in range(0, TILES_PER_ROW):
+            tid = row * TILES_PER_ROW + t
+            col = t * BLOCK_SIZE + ar
+            mask = col < K
+
+            sm_b = tl.load(sm_ptr + sm_row_base + col, mask=mask, other=0).to(tl.int32)
+            t0_byte = tl.load(t0_ptr + t0_row_base + (col >> 2), mask=mask, other=0).to(tl.int32)
+            t0 = (t0_byte >> ((col & 3) * 2)) & 3
+            exp_val = tl.where(t0 == 0, e0, tl.where(t0 == 1, e1, e2))
+
+            t1_base = tl.load(t1_off_ptr + tid)
+            t1_end = tl.load(t1_off_ptr + tid + 1)
+            if t1_end > t1_base:
+                is_t1 = (t0 == 3) & mask
+                t1_idx = t1_base + tl.cumsum(is_t1.to(tl.int32), axis=0) - 1
+                t1_byte = tl.load(t1_ptr + (t1_idx >> 2), mask=is_t1, other=0).to(tl.int32)
+                t1_code = (t1_byte >> ((t1_idx & 3) * 2)) & 3
+                t1_exp = tl.where(t1_code == 0, e3, tl.where(t1_code == 1, e4, e5))
+                exp_val = tl.where(is_t1 & (t1_code < 3), t1_exp, exp_val)
+
+                t2_base = tl.load(t2_off_ptr + tid)
+                t2_end = tl.load(t2_off_ptr + tid + 1)
+                if t2_end > t2_base:
+                    is_t2 = is_t1 & (t1_code == 3)
+                    t2_idx = t2_base + tl.cumsum(is_t2.to(tl.int32), axis=0) - 1
+                    t2_byte = tl.load(t2_ptr + (t2_idx >> 1), mask=is_t2, other=0).to(tl.int32)
+                    t2_code = (t2_byte >> ((t2_idx & 1) * 4)) & 15
+                    is_t2_direct = is_t2 & (t2_code < 15)
+                    t2_exp = tl.load(cb_ptr + 6 + t2_code, mask=is_t2_direct, other=0).to(tl.int32)
+                    exp_val = tl.where(is_t2_direct, t2_exp, exp_val)
+
+                    t3_base = tl.load(t3_off_ptr + tid)
+                    t3_end = tl.load(t3_off_ptr + tid + 1)
+                    if t3_end > t3_base:
+                        is_t3 = is_t2 & (t2_code == 15)
+                        t3_idx = t3_base + tl.cumsum(is_t3.to(tl.int32), axis=0) - 1
+                        t3_exp = tl.load(t3_ptr + t3_idx, mask=is_t3, other=0).to(tl.int32)
+                        exp_val = tl.where(is_t3, t3_exp, exp_val)
+
+            bf16_i32 = ((sm_b & 0x80) << 8) | (exp_val << 7) | (sm_b & 0x7F)
+            w_f32 = (bf16_i32 << 16).to(tl.float32, bitcast=True)
+            x_val = tl.load(x_ptr + col, mask=mask, other=0.0).to(tl.float32)
+            acc_vec += tl.where(mask, w_f32 * x_val, 0.0)
+
+        acc = tl.sum(acc_vec, axis=0)
+        if HAS_BIAS:
+            acc += tl.load(bias_ptr + row).to(tl.float32)
+        tl.store(y_ptr + row, acc.to(y_ptr.dtype.element_ty))
+
+
+def decompress_gpu224_triton(
+    sm: "torch.Tensor",
+    tier0_packed: "torch.Tensor",
+    tier1_packed: "torch.Tensor",
+    tier2_packed: "torch.Tensor",
+    tier3_raw: "torch.Tensor",
+    tile_t1_offsets: "torch.Tensor",
+    tile_t2_offsets: "torch.Tensor",
+    tile_t3_offsets: "torch.Tensor",
+    codebook: "torch.Tensor",
+    shape: tuple[int, ...],
+    rows: int,
+    cols: int,
+    cols_pad: int,
+    tiles_per_row: int,
+    out_buf: "torch.Tensor | None" = None,
+) -> "torch.Tensor":
+    """Triton fallback for bit-exact MadZip-GPU224 -> BF16 decompression."""
+    if not HAS_TRITON:
+        raise ImportError("Triton and PyTorch with CUDA are required for GPU224 Triton decompression.")
+    numel = rows * cols
+    if out_buf is None or out_buf.numel() < numel:
+        out_i16 = torch.empty(numel, dtype=torch.int16, device=sm.device)
+    else:
+        out_i16 = out_buf[:numel]
+
+    num_tiles = rows * tiles_per_row
+    _madzip_gpu224_decode_kernel[(num_tiles,)](
+        sm,
+        tier0_packed,
+        tier1_packed,
+        tier2_packed,
+        tier3_raw,
+        tile_t1_offsets,
+        tile_t2_offsets,
+        tile_t3_offsets,
+        codebook,
+        out_i16,
+        rows,
+        cols,
+        cols_pad,
+        tiles_per_row,
+        BLOCK_SIZE=TILE_SIZE,
+    )
+    return out_i16.view(torch.bfloat16).view(shape)
+
+
+def gemv_gpu224_triton(
+    x_1d: "torch.Tensor",
+    sm: "torch.Tensor",
+    tier0_packed: "torch.Tensor",
+    tier1_packed: "torch.Tensor",
+    tier2_packed: "torch.Tensor",
+    tier3_raw: "torch.Tensor",
+    tile_t1_offsets: "torch.Tensor",
+    tile_t2_offsets: "torch.Tensor",
+    tile_t3_offsets: "torch.Tensor",
+    codebook: "torch.Tensor",
+    rows: int,
+    cols: int,
+    cols_pad: int,
+    tiles_per_row: int,
+    bias: "torch.Tensor | None" = None,
+) -> "torch.Tensor":
+    """Triton fallback for fused MadZip-GPU224 GEMV."""
+    if not HAS_TRITON:
+        raise ImportError("Triton and PyTorch with CUDA are required for GPU224 Triton GEMV.")
+    y = torch.empty(rows, dtype=x_1d.dtype, device=sm.device)
+    has_bias = bias is not None
+    bias_arg = bias if has_bias else x_1d
+    _madzip_gpu224_gemv_kernel[(rows,)](
+        x_1d,
+        sm,
+        tier0_packed,
+        tier1_packed,
+        tier2_packed,
+        tier3_raw,
+        tile_t1_offsets,
+        tile_t2_offsets,
+        tile_t3_offsets,
+        codebook,
+        bias_arg,
+        y,
+        rows,
+        cols,
+        cols_pad,
+        tiles_per_row,
+        HAS_BIAS=has_bias,
+        BLOCK_SIZE=TILE_SIZE,
+        num_warps=8,
+    )
+    return y

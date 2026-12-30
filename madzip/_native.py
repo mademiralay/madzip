@@ -87,6 +87,27 @@ def _ensure_library() -> ctypes.CDLL:
         ]
         lib.madzip_encode_gpu24.restype = ctypes.c_int
 
+    if hasattr(lib, "madzip_encode_gpu224"):
+        lib.madzip_encode_gpu224.argtypes = [
+            ctypes.c_void_p,                    # const uint16_t* w
+            ctypes.c_size_t,                    # size_t rows
+            ctypes.c_size_t,                    # size_t cols
+            ctypes.c_int,                       # int threads
+            ctypes.c_void_p,                    # uint8_t* out_codebook_21
+            ctypes.c_void_p,                    # uint8_t* out_sm
+            ctypes.c_void_p,                    # uint8_t* out_tier0
+            ctypes.c_void_p,                    # int32_t* out_tile_t1_off
+            ctypes.c_void_p,                    # int32_t* out_tile_t2_off
+            ctypes.c_void_p,                    # int32_t* out_tile_t3_off
+            ctypes.POINTER(ctypes.c_void_p),    # uint8_t** out_tier1_ptr
+            ctypes.POINTER(ctypes.c_size_t),    # size_t* out_tier1_len
+            ctypes.POINTER(ctypes.c_void_p),    # uint8_t** out_tier2_ptr
+            ctypes.POINTER(ctypes.c_size_t),    # size_t* out_tier2_len
+            ctypes.POINTER(ctypes.c_void_p),    # uint8_t** out_tier3_ptr
+            ctypes.POINTER(ctypes.c_size_t),    # size_t* out_tier3_len
+        ]
+        lib.madzip_encode_gpu224.restype = ctypes.c_int
+
     _LIB = lib
     return lib
 

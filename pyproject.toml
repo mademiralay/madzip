@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "madzip"
-version = "0.2.0"
+version = "0.3.0"
 description = "Zero-Quantization, Bit-Exact Lossless Compression for BF16 LLMs (CPU .safetensors + GPU VRAM)"
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -15,7 +15,7 @@ requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
 
 [project.optional-dependencies]
-gpu = ["torch>=2.2", "triton>=2.2", "safetensors>=0.4"]
+gpu = ["torch>=2.2", "triton>=2.2", "safetensors>=0.4", "ninja>=1.11"]
 
 [project.scripts]
 madzip = "madzip.cli:main"
@@ -28,4 +28,4 @@ Repository = "https://github.com/mademiralay/madzip"
 include = ["madzip*"]
 
 [tool.setuptools.package-data]
-madzip = ["libmadzip.so"]
+madzip = ["libmadzip.so", "gpu/madzip_cuda.cu"]
