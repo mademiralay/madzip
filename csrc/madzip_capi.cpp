@@ -469,6 +469,149 @@ int madzip_encode_gpu224(
     return 0;
 }
 
+// Fast OpenMP C++17 encoder for MadZip-GPU12 (row-aligned 12-bit Nibble speed codec:
+// 8-bit S+M + 4-bit top-15 exponent + <0.05% sparse 8-bit escape). Zero prefix sum on >95% of tiles.
+int madzip_encode_gpu12(
+    const uint16_t* w,
+    size_t rows,
+    size_t cols,
+    int threads,
+    uint8_t* out_codebook_15,
+    uint8_t* out_sm,
+    uint8_t* out_nibbles,
+    int32_t* out_tile_esc_off,
+    uint8_t** out_esc_ptr,
+    size_t* out_esc_len
+) {
+    if (!out_codebook_15 || !out_esc_ptr || !out_esc_len) return -1;
+    const size_t n = rows * cols;
+    if (n == 0) {
+        std::memset(out_codebook_15, 0, 15);
+        if (out_tile_esc_off) out_tile_esc_off[0] = 0;
+        uint8_t* eb = static_cast<uint8_t*>(std::calloc(4, 1));
+        if (!eb) return -2;
+        *out_esc_ptr = eb; *out_esc_len = 4;
+        return 0;
+    }
+    if (!w || !out_sm || !out_nibbles || !out_tile_esc_off) return -1;
+
+    constexpr size_t TILE = 1024;
+    const size_t cols_pad = ((cols + 15) / 16) * 16;
+    const size_t tiles_per_row = (cols_pad + TILE - 1) / TILE;
+    const size_t num_tiles = rows * tiles_per_row;
+    const size_t nib_row_bytes = cols_pad >> 1;
+
+    int nt = threads;
+#ifdef _OPENMP
+    if (nt <= 0) nt = omp_get_max_threads();
+    if (n < 65536) nt = 1;
+#else
+    nt = 1;
+#endif
+
+    // Pass 1: Parallel histogram over real weights + coalesced S+M
+    uint64_t hist[256] = {};
+    #pragma omp parallel num_threads(nt)
+    {
+        uint64_t lhist[256] = {};
+        #pragma omp for schedule(static)
+        for (int64_t r = 0; r < static_cast<int64_t>(rows); ++r) {
+            const uint16_t* w_row = w + static_cast<size_t>(r) * cols;
+            uint8_t* sm_row = out_sm + static_cast<size_t>(r) * cols_pad;
+            for (size_t c = 0; c < cols; ++c) {
+                uint16_t v = w_row[c];
+                lhist[(v >> 7) & 0xFFu]++;
+                sm_row[c] = static_cast<uint8_t>(((v >> 8) & 0x80u) | (v & 0x7Fu));
+            }
+            for (size_t c = cols; c < cols_pad; ++c) sm_row[c] = 0;
+        }
+        #pragma omp critical
+        {
+            for (int e = 0; e < 256; ++e) hist[e] += lhist[e];
+        }
+    }
+
+    std::array<uint8_t, 256> order;
+    for (int i = 0; i < 256; ++i) order[i] = static_cast<uint8_t>(i);
+    std::stable_sort(order.begin(), order.end(), [&](uint8_t a, uint8_t b) {
+        return hist[a] > hist[b];
+    });
+    for (int r = 0; r < 15; ++r) out_codebook_15[r] = order[r];
+
+    uint8_t exp_to_nib[256];
+    std::memset(exp_to_nib, 15, 256);
+    for (int r = 0; r < 15; ++r) exp_to_nib[out_codebook_15[r]] = static_cast<uint8_t>(r);
+
+    // Pass 2: Parallel nibble pack + per-tile escape counts
+    std::vector<int32_t> esc_cnt(num_tiles, 0);
+    #pragma omp parallel for schedule(static) num_threads(nt)
+    for (int64_t tid = 0; tid < static_cast<int64_t>(num_tiles); ++tid) {
+        const size_t r = static_cast<size_t>(tid) / tiles_per_row;
+        const size_t t = static_cast<size_t>(tid) % tiles_per_row;
+        const size_t k0 = t * TILE;
+        const size_t k_pad_end = std::min(cols_pad, k0 + TILE);
+        const size_t k_real_end = std::min(cols, k_pad_end);
+        const uint16_t* w_row = w + r * cols;
+        uint8_t* dst = out_nibbles + r * nib_row_bytes + (k0 >> 1);
+
+        int32_t ce = 0;
+        const size_t full_real_end = k0 + ((k_real_end > k0 ? (k_real_end - k0) : 0) & ~size_t(1));
+        size_t j = 0;
+        for (size_t c = k0; c < full_real_end; c += 2, ++j) {
+            uint8_t q0 = exp_to_nib[(w_row[c + 0] >> 7) & 0xFFu];
+            uint8_t q1 = exp_to_nib[(w_row[c + 1] >> 7) & 0xFFu];
+            dst[j] = static_cast<uint8_t>(q0 | (q1 << 4));
+            if (q0 == 15) ce++;
+            if (q1 == 15) ce++;
+        }
+        for (size_t c = full_real_end; c < k_pad_end; c += 2, ++j) {
+            uint8_t lo = 0, hi = 0;
+            if (c < k_real_end) {
+                lo = exp_to_nib[(w_row[c] >> 7) & 0xFFu];
+                if (lo == 15) ce++;
+            }
+            if (c + 1 < k_real_end) {
+                hi = exp_to_nib[(w_row[c + 1] >> 7) & 0xFFu];
+                if (hi == 15) ce++;
+            }
+            dst[j] = static_cast<uint8_t>(lo | (hi << 4));
+        }
+        esc_cnt[tid] = ce;
+    }
+
+    size_t total_esc = 0;
+    for (size_t tid = 0; tid < num_tiles; ++tid) {
+        out_tile_esc_off[tid] = static_cast<int32_t>(total_esc);
+        total_esc += static_cast<size_t>(esc_cnt[tid]);
+    }
+    out_tile_esc_off[num_tiles] = static_cast<int32_t>(total_esc);
+
+    const size_t esc_bytes = (total_esc > 0) ? (total_esc + 4) : 4;
+    uint8_t* esc_buf = static_cast<uint8_t*>(std::calloc(esc_bytes, 1));
+    if (!esc_buf) return -2;
+
+    if (total_esc > 0) {
+        #pragma omp parallel for schedule(static) num_threads(nt)
+        for (int64_t tid = 0; tid < static_cast<int64_t>(num_tiles); ++tid) {
+            if (esc_cnt[tid] == 0) continue;
+            const size_t r = static_cast<size_t>(tid) / tiles_per_row;
+            const size_t t = static_cast<size_t>(tid) % tiles_per_row;
+            const size_t k0 = t * TILE;
+            const size_t k_real_end = std::min(cols, k0 + TILE);
+            const uint16_t* w_row = w + r * cols;
+            size_t pe = static_cast<size_t>(out_tile_esc_off[tid]);
+            for (size_t c = k0; c < k_real_end; ++c) {
+                uint8_t e = static_cast<uint8_t>((w_row[c] >> 7) & 0xFFu);
+                if (exp_to_nib[e] == 15) esc_buf[pe++] = e;
+            }
+        }
+    }
+
+    *out_esc_ptr = esc_buf;
+    *out_esc_len = esc_bytes;
+    return 0;
+}
+
 void madzip_free(void* ptr) {
     std::free(ptr);
 }

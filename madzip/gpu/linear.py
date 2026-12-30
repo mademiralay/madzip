@@ -11,12 +11,15 @@ from __future__ import annotations
 import numpy as np
 
 from .cuda_ext import (
+    decompress_gpu12_cuda,
     decompress_gpu224_cuda,
+    gemv_gpu12_cuda,
     gemv_gpu224_cuda,
     gemv_gpu24_cuda,
     has_cuda_ext,
 )
 from .format import GPU24Packed, encode_gpu24_numpy
+from .format12 import GPU12Packed, encode_gpu12_numpy
 from .format224 import GPU224Packed, encode_gpu224_numpy
 from .triton_kernels import (
     HAS_TRITON,
@@ -60,22 +63,24 @@ def _get_scratch(device: "torch.device", min_numel: int) -> "torch.Tensor":
 def _resolve_backend(backend: str, codec: str) -> str:
     if backend not in ("auto", "cuda", "triton"):
         raise ValueError(f"Unknown backend '{backend}'. Choose from: 'auto', 'cuda', 'triton'.")
-    if codec not in ("gpu224", "gpu24"):
-        raise ValueError(f"Unknown codec '{codec}'. Choose from: 'gpu224', 'gpu24'.")
+    if codec not in ("gpu12", "gpu24", "gpu224"):
+        raise ValueError(f"Unknown codec '{codec}'. Choose from: 'gpu12', 'gpu24', 'gpu224'.")
     if backend == "cuda":
         if not has_cuda_ext(verbose=True):
             raise RuntimeError("Native CUDA C++ backend requested, but nvcc JIT build is unavailable.")
         return "cuda"
     if backend == "triton":
+        if codec == "gpu12":
+            raise ValueError("codec='gpu12' requires native CUDA C++ backend ('auto' or 'cuda').")
         if not HAS_TRITON:
             raise ImportError("Triton backend requested, but Triton is not installed.")
         return "triton"
     # auto: prefer native CUDA C++ warp-__popc extension, fall back gracefully to Triton
     if has_cuda_ext():
         return "cuda"
-    if HAS_TRITON:
+    if HAS_TRITON and codec != "gpu12":
         return "triton"
-    raise ImportError("Either CUDA C++ (nvcc) or Triton is required for MadZip GPU inference.")
+    raise ImportError("CUDA C++ (nvcc) or Triton is required for MadZip GPU inference.")
 
 
 if HAS_TORCH:
@@ -96,7 +101,21 @@ if HAS_TORCH:
             self.backend = _resolve_backend(backend, codec)
             self.weight_shape = (int(w_u16.shape[0]), int(w_u16.shape[1]))
 
-            if codec == "gpu224":
+            if codec == "gpu12":
+                packed12: GPU12Packed = encode_gpu12_numpy(w_u16)
+                self.orig_bytes = packed12.orig_bytes
+                self.vram_bytes = packed12.vram_bytes
+                self.rows = packed12.rows
+                self.cols = packed12.cols
+                self.cols_pad = packed12.cols_pad
+                self.tiles_per_row = packed12.tiles_per_row
+
+                self.register_buffer("sm", torch.from_numpy(packed12.sm).to(target_dev))
+                self.register_buffer("nibbles", torch.from_numpy(packed12.nibbles).to(target_dev))
+                self.register_buffer("esc_raw", torch.from_numpy(packed12.esc_raw).to(target_dev))
+                self.register_buffer("tile_esc_offsets", torch.from_numpy(packed12.tile_esc_offsets).to(target_dev))
+                self.register_buffer("codebook", torch.from_numpy(packed12.codebook).to(target_dev))
+            elif codec == "gpu224":
                 packed: GPU224Packed = encode_gpu224_numpy(w_u16)
                 self.orig_bytes = packed.orig_bytes
                 self.vram_bytes = packed.vram_bytes
@@ -139,6 +158,20 @@ if HAS_TORCH:
         def decompress_weight(self) -> torch.Tensor:
             numel = self.rows * self.cols
             scratch = _get_scratch(self.sm.device, numel)
+            if self.codec == "gpu12":
+                return decompress_gpu12_cuda(
+                    self.sm,
+                    self.nibbles,
+                    self.esc_raw,
+                    self.tile_esc_offsets,
+                    self.codebook,
+                    self.weight_shape,
+                    self.rows,
+                    self.cols,
+                    self.cols_pad,
+                    self.tiles_per_row,
+                    out_buf=scratch,
+                )
             if self.codec == "gpu224":
                 if self.backend == "cuda":
                     return decompress_gpu224_cuda(
@@ -188,6 +221,20 @@ if HAS_TORCH:
             )
 
         def gemv(self, x_1d: torch.Tensor) -> torch.Tensor:
+            if self.codec == "gpu12":
+                return gemv_gpu12_cuda(
+                    x_1d,
+                    self.sm,
+                    self.nibbles,
+                    self.esc_raw,
+                    self.tile_esc_offsets,
+                    self.codebook,
+                    self.rows,
+                    self.cols,
+                    self.cols_pad,
+                    self.tiles_per_row,
+                    bias=self.bias,
+                )
             if self.codec == "gpu224":
                 if self.backend == "cuda":
                     return gemv_gpu224_cuda(

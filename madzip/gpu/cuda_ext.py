@@ -53,7 +53,7 @@ def _get_cuda_ext(verbose: bool = False):
             os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
 
         _CUDA_EXT = load(
-            name="madzip_cuda_v03",
+            name="madzip_cuda_v031",
             sources=[str(cu_path)],
             extra_cuda_cflags=["-O3", "-lineinfo"],
             extra_cflags=["-O3"],
@@ -207,4 +207,80 @@ def gemv_gpu24_cuda(
         has_bias,
         M,
         K,
+    )
+
+
+def decompress_gpu12_cuda(
+    sm: "torch.Tensor",
+    nibbles: "torch.Tensor",
+    esc_raw: "torch.Tensor",
+    tile_esc_offsets: "torch.Tensor",
+    codebook: "torch.Tensor",
+    shape: tuple[int, ...],
+    rows: int,
+    cols: int,
+    cols_pad: int,
+    tiles_per_row: int,
+    out_buf: "torch.Tensor | None" = None,
+) -> "torch.Tensor":
+    """Bit-exact MadZip-GPU12 -> BF16 tensor decompression using native CUDA C++."""
+    ext = _get_cuda_ext()
+    if ext is None:
+        raise RuntimeError(f"MadZip CUDA extension unavailable: {_CUDA_EXT_ERROR}")
+
+    numel = rows * cols
+    if out_buf is None or out_buf.numel() < numel:
+        out_i16 = torch.empty(numel, dtype=torch.int16, device=sm.device)
+    else:
+        out_i16 = out_buf[:numel]
+
+    ext.decompress_gpu12_into(
+        sm,
+        nibbles,
+        esc_raw,
+        tile_esc_offsets,
+        codebook,
+        out_i16,
+        int(rows),
+        int(cols),
+        int(cols_pad),
+        int(tiles_per_row),
+    )
+    return out_i16.view(torch.bfloat16).view(shape)
+
+
+def gemv_gpu12_cuda(
+    x_1d: "torch.Tensor",
+    sm: "torch.Tensor",
+    nibbles: "torch.Tensor",
+    esc_raw: "torch.Tensor",
+    tile_esc_offsets: "torch.Tensor",
+    codebook: "torch.Tensor",
+    rows: int,
+    cols: int,
+    cols_pad: int,
+    tiles_per_row: int,
+    bias: "torch.Tensor | None" = None,
+) -> "torch.Tensor":
+    """Fused branchless MadZip-GPU12 (Speed Mode) CUDA GEMV: y = W @ x_1d (+ bias) for arbitrary (M, K)."""
+    ext = _get_cuda_ext()
+    if ext is None:
+        raise RuntimeError(f"MadZip CUDA extension unavailable: {_CUDA_EXT_ERROR}")
+
+    xc = x_1d.contiguous()
+    has_bias = bias is not None
+    bias_arg = bias if has_bias else xc
+    return ext.gemv_gpu12(
+        xc,
+        sm,
+        nibbles,
+        esc_raw,
+        tile_esc_offsets,
+        codebook,
+        bias_arg,
+        has_bias,
+        int(rows),
+        int(cols),
+        int(cols_pad),
+        int(tiles_per_row),
     )

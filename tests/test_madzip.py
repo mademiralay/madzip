@@ -445,5 +445,33 @@ class TestMadZipGPU224(unittest.TestCase):
             np.testing.assert_allclose(y_out, y_ref, rtol=1e-5, atol=1e-5)
 
 
+class TestMadZipGPU12(unittest.TestCase):
+    def test_gpu12_edge_shapes_and_cpp_parity(self):
+        from madzip.gpu.format12 import (
+            _encode_gpu12_pure_numpy,
+            decode_gpu12_numpy,
+            encode_gpu12_numpy,
+        )
+
+        for rows, cols in ((1, 1), (1, 15), (1, 16), (1, 17), (7, 17), (5, 1023), (5, 1024), (5, 1025), (6, 1536), (128, 768)):
+            w = _make_fake_bf16_weights(rows * cols, seed=rows * 43 + cols).reshape(rows, cols)
+            flat = w.ravel()
+            for k in range(min(30, flat.size)):
+                flat[k] = np.uint16((((k * 7) & 0xFF) << 7) | (k & 0x7F) | ((k & 1) << 15))
+            c_pack = encode_gpu12_numpy(w)
+            p_pack = _encode_gpu12_pure_numpy(w, w.shape)
+            for field in ("codebook", "sm", "nibbles", "esc_raw", "tile_esc_offsets"):
+                self.assertTrue(
+                    np.array_equal(getattr(c_pack, field), getattr(p_pack, field)),
+                    f"GPU12 C++ vs NumPy mismatch in {field} at {(rows, cols)}",
+                )
+            self.assertTrue(np.array_equal(decode_gpu12_numpy(c_pack), w), f"GPU12 decode mismatch at {(rows, cols)}")
+
+        w_big = _make_fake_bf16_weights(256 * 1024, seed=42).reshape(256, 1024)
+        p_big = encode_gpu12_numpy(w_big)
+        self.assertTrue(np.array_equal(decode_gpu12_numpy(p_big), w_big))
+        self.assertGreater(p_big.savings_pct, 24.5)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

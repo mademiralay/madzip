@@ -30,7 +30,14 @@ import time
 import numpy as np
 from huggingface_hub import hf_hub_download
 
-from madzip.gpu import decode_gpu24_numpy, encode_gpu24_numpy
+from madzip.gpu import (
+    decode_gpu12_numpy,
+    decode_gpu224_numpy,
+    decode_gpu24_numpy,
+    encode_gpu12_numpy,
+    encode_gpu224_numpy,
+    encode_gpu24_numpy,
+)
 from madzip.safetensors_io import pack_safetensors, unpack_safetensors
 
 TARGETS = [
@@ -52,15 +59,17 @@ TARGETS = [
 ]
 
 
-def evaluate_gpu24(sf_path: str) -> dict:
-    """Measure exact MadZip-GPU24 VRAM compression across qualifying BF16 Linear tensors."""
+def evaluate_gpu_codecs(sf_path: str) -> dict:
+    """Measure exact MadZip GPU12 / GPU24 / GPU224 VRAM compression across qualifying BF16 Linear tensors."""
     with open(sf_path, "rb") as f:
         hdr_len = struct.unpack("<Q", f.read(8))[0]
         hdr = json.loads(f.read(hdr_len).decode("utf-8"))
         data_base = 8 + hdr_len
 
         orig_lin = 0
-        vram_lin = 0
+        v12_lin = 0
+        v24_lin = 0
+        v224_lin = 0
         n_lin = 0
         verified = 0
         bit_exact = True
@@ -77,20 +86,30 @@ def evaluate_gpu24(sf_path: str) -> dict:
                 f.seek(data_base + s0)
                 arr = np.frombuffer(f.read(nbytes), dtype=np.uint16)
                 arr2d = arr.reshape(shape[0], shape[1]) if len(shape) == 2 else arr.reshape(-1, shape[-1])
-                packed = encode_gpu24_numpy(arr2d)
-                orig_lin += packed.orig_bytes
-                vram_lin += packed.vram_bytes
+                p12 = encode_gpu12_numpy(arr2d)
+                p24 = encode_gpu24_numpy(arr2d)
+                p224 = encode_gpu224_numpy(arr2d)
+                orig_lin += p24.orig_bytes
+                v12_lin += p12.vram_bytes
+                v24_lin += p24.vram_bytes
+                v224_lin += p224.vram_bytes
                 n_lin += 1
                 if verified < 8 or (n_lin % 25 == 0):
-                    if not np.array_equal(decode_gpu24_numpy(packed), arr2d):
+                    if not (
+                        np.array_equal(decode_gpu12_numpy(p12), arr2d)
+                        and np.array_equal(decode_gpu24_numpy(p24), arr2d)
+                        and np.array_equal(decode_gpu224_numpy(p224), arr2d)
+                    ):
                         bit_exact = False
                     verified += 1
-                del packed, arr, arr2d
+                del p12, p24, p224, arr, arr2d
 
     return {
         "n_lin": n_lin,
-        "gpu24_sav_pct": (1.0 - vram_lin / orig_lin) * 100.0 if orig_lin else 0.0,
-        "gpu24_bpw": (vram_lin * 8.0) / (orig_lin / 2.0) if orig_lin else 0.0,
+        "gpu12_sav_pct": (1.0 - v12_lin / orig_lin) * 100.0 if orig_lin else 0.0,
+        "gpu24_sav_pct": (1.0 - v24_lin / orig_lin) * 100.0 if orig_lin else 0.0,
+        "gpu224_sav_pct": (1.0 - v224_lin / orig_lin) * 100.0 if orig_lin else 0.0,
+        "gpu224_bpw": (v224_lin * 8.0) / (orig_lin / 2.0) if orig_lin else 0.0,
         "bit_exact": bit_exact,
     }
 
@@ -114,12 +133,13 @@ def main():
             orig_mib = os.path.getsize(local_path) / (1024 * 1024)
             ps = pack_safetensors(local_path, mzip_path, preset=args.preset)
             vs = unpack_safetensors(mzip_path, os.devnull, verify_hash=True)
-            gs = evaluate_gpu24(local_path)
+            gs = evaluate_gpu_codecs(local_path)
             assert vs["sha256_verified"] and gs["bit_exact"], f"Verification failed for {label}!"
 
             print(
-                f"[{modality:15s}] {label:28s} | {orig_mib:6.0f} -> {ps['comp_bytes']/(1024**2):6.0f} MiB "
-                f"| Disk: -{ps['savings_pct']:.2f}% | GPU24: -{gs['gpu24_sav_pct']:.2f}% ({gs['gpu24_bpw']:.3f} bpw, {gs['n_lin']} layers) "
+                f"[{modality:15s}] {label:26s} | {orig_mib:6.0f} -> {ps['comp_bytes']/(1024**2):6.0f} MiB "
+                f"| Disk: -{ps['savings_pct']:.2f}% | GPU12: -{gs['gpu12_sav_pct']:.2f}% "
+                f"| GPU24: -{gs['gpu24_sav_pct']:.2f}% | GPU224: -{gs['gpu224_sav_pct']:.2f}% ({gs['gpu224_bpw']:.3f} bpw) "
                 f"| 0-ERR ({time.perf_counter() - t0:.1f}s)",
                 flush=True,
             )

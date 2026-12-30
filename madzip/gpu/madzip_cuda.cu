@@ -618,6 +618,273 @@ void madzip_gpu24_gemv_kernel(
     }
 }
 
+// ============================================================================
+// 4. MadZip-GPU12 Bit-Exact Decompression Kernel (Speed Mode, 12-bit Nibble)
+// ============================================================================
+__global__ __launch_bounds__(128, 6)
+void madzip_gpu12_decompress_kernel(
+    const uint8_t* __restrict__ sm,
+    const uint8_t* __restrict__ nibbles,
+    const uint8_t* __restrict__ esc_raw,
+    const int32_t* __restrict__ tile_esc_offsets,
+    const uint8_t* __restrict__ codebook,
+    uint16_t* __restrict__ out_u16,
+    int rows,
+    int cols,
+    int cols_pad,
+    int tiles_per_row
+) {
+    __shared__ uint32_t s_cb7[16];
+    const int tid_blk = threadIdx.x;
+    if (tid_blk < 15) {
+        s_cb7[tid_blk] = static_cast<uint32_t>(codebook[tid_blk]) << 7;
+    } else if (tid_blk == 15) {
+        s_cb7[15] = 0u;
+    }
+    __syncthreads();
+
+    const int warp_id = tid_blk >> 5;
+    const int lane = tid_blk & 31;
+    const int num_tiles = rows * tiles_per_row;
+    const int tid = blockIdx.x * 4 + warp_id;
+    if (tid >= num_tiles) return;
+
+    const int row = tid / tiles_per_row;
+    const int t = tid - row * tiles_per_row;
+    const int tile_k0 = t * 1024;
+    const int tile_pad_len = min(1024, cols_pad - tile_k0);
+    const int tile_real_len = max(0, min(1024, cols - tile_k0));
+
+    const uint8_t* sm_tile = sm + static_cast<int64_t>(row) * cols_pad + tile_k0;
+    const uint8_t* nib_tile = nibbles + static_cast<int64_t>(row) * (cols_pad >> 1) + (tile_k0 >> 1);
+    uint16_t* out_tile = out_u16 + static_cast<int64_t>(row) * cols + tile_k0;
+
+    int sub_esc_base = tile_esc_offsets[tid];
+    const bool has_esc = (tile_esc_offsets[tid + 1] > sub_esc_base);
+
+    #pragma unroll 2
+    for (int sub = 0; sub < 2; ++sub) {
+        const int sub_k = sub * 512;
+        if (sub_k >= tile_pad_len) break;
+        const int local_k = sub_k + (lane << 4);
+        const bool active = (local_k < tile_pad_len);
+
+        uint4 sm4 = {0u, 0u, 0u, 0u};
+        uint2 nib2 = {0u, 0u};
+        if (active) {
+            sm4 = *reinterpret_cast<const uint4*>(sm_tile + local_k);
+            nib2 = *reinterpret_cast<const uint2*>(nib_tile + (local_k >> 1));
+        }
+
+        int p_esc = 0;
+        if (has_esc) {
+            int lane_esc_cnt = 0;
+            if (active) {
+                uint32_t m0 = nib2.x & (nib2.x >> 1);
+                m0 = (m0 & (m0 >> 2)) & 0x11111111u;
+                uint32_t m1 = nib2.y & (nib2.y >> 1);
+                m1 = (m1 & (m1 >> 2)) & 0x11111111u;
+                lane_esc_cnt = __popc(m0) + __popc(m1);
+            }
+            const int inc = warp_inclusive_scan(lane_esc_cnt, lane);
+            p_esc = sub_esc_base + (inc - lane_esc_cnt);
+            sub_esc_base += __shfl_sync(0xFFFFFFFFu, inc, 31);
+        }
+
+        if (active && local_k < tile_real_len) {
+            alignas(16) uint16_t out16[16];
+            const uint32_t sm_words[4] = {sm4.x, sm4.y, sm4.z, sm4.w};
+            #pragma unroll
+            for (int widx = 0; widx < 4; ++widx) {
+                const uint32_t sw = sm_words[widx];
+                const uint32_t nw = (widx < 2) ? nib2.x : nib2.y;
+                const int nbase = (widx & 1) << 4;
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const int j = (widx << 2) + b;
+                    if (local_k + j < tile_real_len) {
+                        const uint32_t sm_b = (sw >> (b << 3)) & 0xFFu;
+                        const uint32_t c = (nw >> (nbase + (b << 2))) & 15u;
+                        const uint32_t exp7 = (has_esc && c == 15u)
+                            ? (static_cast<uint32_t>(esc_raw[p_esc++]) << 7)
+                            : s_cb7[c];
+                        out16[j] = static_cast<uint16_t>(((sm_b & 0x80u) << 8) | exp7 | (sm_b & 0x7Fu));
+                    }
+                }
+            }
+
+            uint16_t* dst = out_tile + local_k;
+            if (local_k + 16 <= tile_real_len && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
+                uint4* dst4 = reinterpret_cast<uint4*>(dst);
+                const uint4* src4 = reinterpret_cast<const uint4*>(out16);
+                dst4[0] = src4[0];
+                dst4[1] = src4[1];
+            } else {
+                const int lim = min(16, tile_real_len - local_k);
+                for (int j = 0; j < lim; ++j) {
+                    dst[j] = out16[j];
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. MadZip-GPU12 Fused Branchless GEMV Kernel (Speed Mode, ZERO prefix sum on >95% tiles!)
+// ============================================================================
+template <typename scalar_t>
+__global__ __launch_bounds__(128, 6)
+void madzip_gpu12_gemv_kernel(
+    const scalar_t* __restrict__ x,
+    const uint8_t* __restrict__ sm,
+    const uint8_t* __restrict__ nibbles,
+    const uint8_t* __restrict__ esc_raw,
+    const int32_t* __restrict__ tile_esc_offsets,
+    const uint8_t* __restrict__ codebook,
+    const scalar_t* __restrict__ bias,
+    scalar_t* __restrict__ y,
+    int M,
+    int K,
+    int cols_pad,
+    int tiles_per_row
+) {
+    __shared__ float x_s[64][17];
+    // 15 entries (<32 banks) => mathematically 0 bank conflicts on random warp LUT reads!
+    __shared__ uint32_t s_cb23[16];
+
+    const int tid_blk = threadIdx.x;
+    const int warp_id = tid_blk >> 5;
+    const int lane = tid_blk & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    const bool row_valid = (row < M);
+
+    if (tid_blk < 15) {
+        s_cb23[tid_blk] = static_cast<uint32_t>(codebook[tid_blk]) << 23;
+    } else if (tid_blk == 15) {
+        s_cb23[15] = 0u;
+    }
+    __syncthreads();
+
+    const uint8_t* sm_row = row_valid ? (sm + static_cast<int64_t>(row) * cols_pad) : nullptr;
+    const uint8_t* nib_row = row_valid ? (nibbles + static_cast<int64_t>(row) * (cols_pad >> 1)) : nullptr;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (int t = 0; t < tiles_per_row; ++t) {
+        const int tile_k0 = t * 1024;
+
+        #pragma unroll
+        for (int i = tid_blk; i < 1024; i += 128) {
+            const int k_idx = tile_k0 + i;
+            x_s[i >> 4][i & 15] = (k_idx < K) ? to_f32<scalar_t>(x[k_idx]) : 0.0f;
+        }
+        __syncthreads();
+
+        if (row_valid) {
+            const int tid = row * tiles_per_row + t;
+            const int tile_pad_len = min(1024, cols_pad - tile_k0);
+            const int tile_real_len = max(0, min(1024, K - tile_k0));
+            const bool is_full_tile = (tile_real_len == 1024);
+
+            int sub_esc_base = tile_esc_offsets[tid];
+            const bool has_esc = (tile_esc_offsets[tid + 1] > sub_esc_base);
+
+            #pragma unroll 2
+            for (int sub = 0; sub < 2; ++sub) {
+                const int sub_k = sub * 512;
+                if (sub_k >= tile_pad_len) break;
+                const int local_k = sub_k + (lane << 4);
+                const bool active = (local_k < tile_pad_len);
+
+                uint4 sm4 = {0u, 0u, 0u, 0u};
+                uint2 nib2 = {0u, 0u};
+                if (active) {
+                    sm4 = *reinterpret_cast<const uint4*>(sm_row + tile_k0 + local_k);
+                    nib2 = *reinterpret_cast<const uint2*>(nib_row + ((tile_k0 + local_k) >> 1));
+                }
+
+                if (is_full_tile && !has_esc) {
+                    // Ultra-fast branchless hot path (>95% of tiles): ZERO prefix sum, ZERO shuffles!
+                    const float* xp = x_s[(sub << 5) + lane];
+                    const uint32_t sm_words[4] = {sm4.x, sm4.y, sm4.z, sm4.w};
+                    #pragma unroll
+                    for (int widx = 0; widx < 4; ++widx) {
+                        const uint32_t sw = sm_words[widx];
+                        const uint32_t nw = (widx < 2) ? nib2.x : nib2.y;
+                        const int nbase = (widx & 1) << 4;
+                        #pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const int j = (widx << 2) + b;
+                            const uint32_t sm_b = (sw >> (b << 3)) & 0xFFu;
+                            const uint32_t c = (nw >> (nbase + (b << 2))) & 15u;
+                            const uint32_t exp23 = s_cb23[c];
+                            const uint32_t f32_bits = ((sm_b & 0x80u) << 24) | exp23 | ((sm_b & 0x7Fu) << 16);
+                            const float wf = __uint_as_float(f32_bits);
+                            if (b & 1) acc1 = fmaf(wf, xp[j], acc1);
+                            else       acc0 = fmaf(wf, xp[j], acc0);
+                        }
+                    }
+                } else {
+                    int p_esc = 0;
+                    if (has_esc) {
+                        int lane_esc_cnt = 0;
+                        if (active) {
+                            uint32_t m0 = nib2.x & (nib2.x >> 1);
+                            m0 = (m0 & (m0 >> 2)) & 0x11111111u;
+                            uint32_t m1 = nib2.y & (nib2.y >> 1);
+                            m1 = (m1 & (m1 >> 2)) & 0x11111111u;
+                            lane_esc_cnt = __popc(m0) + __popc(m1);
+                        }
+                        const int inc = warp_inclusive_scan(lane_esc_cnt, lane);
+                        p_esc = sub_esc_base + (inc - lane_esc_cnt);
+                        sub_esc_base += __shfl_sync(0xFFFFFFFFu, inc, 31);
+                    }
+                    if (active) {
+                        const float* xp = x_s[(sub << 5) + lane];
+                        const uint32_t sm_words[4] = {sm4.x, sm4.y, sm4.z, sm4.w};
+                        #pragma unroll
+                        for (int widx = 0; widx < 4; ++widx) {
+                            const uint32_t sw = sm_words[widx];
+                            const uint32_t nw = (widx < 2) ? nib2.x : nib2.y;
+                            const int nbase = (widx & 1) << 4;
+                            #pragma unroll
+                            for (int b = 0; b < 4; ++b) {
+                                const int j = (widx << 2) + b;
+                                if (local_k + j < tile_real_len) {
+                                    const uint32_t sm_b = (sw >> (b << 3)) & 0xFFu;
+                                    const uint32_t c = (nw >> (nbase + (b << 2))) & 15u;
+                                    const uint32_t exp23 = (has_esc && c == 15u)
+                                        ? (static_cast<uint32_t>(esc_raw[p_esc++]) << 23)
+                                        : s_cb23[c];
+                                    const uint32_t f32_bits = ((sm_b & 0x80u) << 24) | exp23 | ((sm_b & 0x7Fu) << 16);
+                                    const float wf = __uint_as_float(f32_bits);
+                                    if (b & 1) acc1 = fmaf(wf, xp[j], acc1);
+                                    else       acc0 = fmaf(wf, xp[j], acc0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (t + 1 < tiles_per_row) {
+            __syncthreads();
+        }
+    }
+
+    if (row_valid) {
+        float acc = warp_sum_reduce(acc0 + acc1);
+        if (lane == 0) {
+            if (bias != nullptr) {
+                acc += to_f32<scalar_t>(bias[row]);
+            }
+            y[row] = from_f32<scalar_t>(acc);
+        }
+    }
+}
+
 } // anonymous namespace
 
 // ============================================================================
@@ -865,7 +1132,134 @@ torch::Tensor gemv_gpu24_cuda_launch(
     return y;
 }
 
+void decompress_gpu12_cuda_into(
+    torch::Tensor sm,
+    torch::Tensor nibbles,
+    torch::Tensor esc_raw,
+    torch::Tensor tile_esc_offsets,
+    torch::Tensor codebook,
+    torch::Tensor out_i16,
+    int64_t rows,
+    int64_t cols,
+    int64_t cols_pad,
+    int64_t tiles_per_row
+) {
+    TORCH_CHECK(sm.is_cuda(), "sm must be a CUDA tensor");
+    TORCH_CHECK(out_i16.is_cuda() && out_i16.scalar_type() == at::kShort, "out_i16 must be CUDA int16");
+    if (rows == 0 || cols == 0) return;
+
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(sm.data_ptr()) & 15u) == 0u, "sm must be 16-byte aligned");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(nibbles.data_ptr()) & 7u) == 0u, "nibbles must be 8-byte aligned");
+
+    c10::cuda::CUDAGuard device_guard(sm.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    const int num_tiles = static_cast<int>(rows * tiles_per_row);
+    const int blocks = (num_tiles + 3) / 4;
+
+    madzip_gpu12_decompress_kernel<<<blocks, 128, 0, stream>>>(
+        sm.data_ptr<uint8_t>(),
+        nibbles.data_ptr<uint8_t>(),
+        esc_raw.data_ptr<uint8_t>(),
+        tile_esc_offsets.data_ptr<int32_t>(),
+        codebook.data_ptr<uint8_t>(),
+        reinterpret_cast<uint16_t*>(out_i16.data_ptr<int16_t>()),
+        static_cast<int>(rows),
+        static_cast<int>(cols),
+        static_cast<int>(cols_pad),
+        static_cast<int>(tiles_per_row)
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+torch::Tensor gemv_gpu12_cuda_launch(
+    torch::Tensor x,
+    torch::Tensor sm,
+    torch::Tensor nibbles,
+    torch::Tensor esc_raw,
+    torch::Tensor tile_esc_offsets,
+    torch::Tensor codebook,
+    torch::Tensor bias,
+    bool has_bias,
+    int64_t M,
+    int64_t K,
+    int64_t cols_pad,
+    int64_t tiles_per_row
+) {
+    TORCH_CHECK(x.is_cuda() && sm.is_cuda(), "Inputs must be CUDA tensors");
+    c10::cuda::CUDAGuard device_guard(sm.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    auto y = torch::empty({M}, x.options());
+    if (M == 0) return y;
+
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(sm.data_ptr()) & 15u) == 0u, "sm must be 16-byte aligned");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(nibbles.data_ptr()) & 7u) == 0u, "nibbles must be 8-byte aligned");
+
+    torch::Tensor bias_t = bias;
+    if (has_bias && (bias_t.scalar_type() != x.scalar_type() || !bias_t.is_contiguous())) {
+        bias_t = bias_t.to(x.scalar_type()).contiguous();
+    }
+
+    const int blocks = static_cast<int>((M + 3) / 4);
+    const auto dtype = x.scalar_type();
+
+    if (dtype == at::kBFloat16) {
+        madzip_gpu12_gemv_kernel<__nv_bfloat16><<<blocks, 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+            sm.data_ptr<uint8_t>(),
+            nibbles.data_ptr<uint8_t>(),
+            esc_raw.data_ptr<uint8_t>(),
+            tile_esc_offsets.data_ptr<int32_t>(),
+            codebook.data_ptr<uint8_t>(),
+            has_bias ? reinterpret_cast<const __nv_bfloat16*>(bias_t.data_ptr()) : nullptr,
+            reinterpret_cast<__nv_bfloat16*>(y.data_ptr()),
+            static_cast<int>(M),
+            static_cast<int>(K),
+            static_cast<int>(cols_pad),
+            static_cast<int>(tiles_per_row)
+        );
+    } else if (dtype == at::kHalf) {
+        madzip_gpu12_gemv_kernel<__half><<<blocks, 128, 0, stream>>>(
+            reinterpret_cast<const __half*>(x.data_ptr()),
+            sm.data_ptr<uint8_t>(),
+            nibbles.data_ptr<uint8_t>(),
+            esc_raw.data_ptr<uint8_t>(),
+            tile_esc_offsets.data_ptr<int32_t>(),
+            codebook.data_ptr<uint8_t>(),
+            has_bias ? reinterpret_cast<const __half*>(bias_t.data_ptr()) : nullptr,
+            reinterpret_cast<__half*>(y.data_ptr()),
+            static_cast<int>(M),
+            static_cast<int>(K),
+            static_cast<int>(cols_pad),
+            static_cast<int>(tiles_per_row)
+        );
+    } else if (dtype == at::kFloat) {
+        madzip_gpu12_gemv_kernel<float><<<blocks, 128, 0, stream>>>(
+            x.data_ptr<float>(),
+            sm.data_ptr<uint8_t>(),
+            nibbles.data_ptr<uint8_t>(),
+            esc_raw.data_ptr<uint8_t>(),
+            tile_esc_offsets.data_ptr<int32_t>(),
+            codebook.data_ptr<uint8_t>(),
+            has_bias ? bias_t.data_ptr<float>() : nullptr,
+            y.data_ptr<float>(),
+            static_cast<int>(M),
+            static_cast<int>(K),
+            static_cast<int>(cols_pad),
+            static_cast<int>(tiles_per_row)
+        );
+    } else {
+        TORCH_CHECK(false, "gemv_gpu12_cuda supports bfloat16, float16, or float32 activations");
+    }
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return y;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("decompress_gpu12_into", &decompress_gpu12_cuda_into, "MadZip-GPU12 bit-exact CUDA decode");
+    m.def("gemv_gpu12", &gemv_gpu12_cuda_launch, "MadZip-GPU12 branchless speed CUDA GEMV");
     m.def("decompress_gpu224_into", &decompress_gpu224_cuda_into, "MadZip-GPU224 bit-exact CUDA decode");
     m.def("gemv_gpu224", &gemv_gpu224_cuda_launch, "MadZip-GPU224 fused warp-popc CUDA GEMV");
     m.def("gemv_gpu24", &gemv_gpu24_cuda_launch, "MadZip-GPU24 fused warp-popc CUDA GEMV (K % 1024 == 0)");
