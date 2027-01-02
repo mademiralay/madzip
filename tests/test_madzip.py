@@ -473,5 +473,136 @@ class TestMadZipGPU12(unittest.TestCase):
         self.assertGreater(p_big.savings_pct, 24.5)
 
 
+class TestMadZipV04Ops(unittest.TestCase):
+    def test_custom_op_registration_and_fake_tensor_shapes(self):
+        try:
+            import torch
+            from torch._subclasses.fake_tensor import FakeTensorMode
+        except ImportError:
+            self.skipTest("PyTorch not installed")
+
+        from madzip.gpu.ops import HAS_CUSTOM_OP, register_madzip_ops
+
+        if not HAS_CUSTOM_OP:
+            self.skipTest("torch.library.custom_op requires PyTorch >= 2.4")
+
+        self.assertTrue(register_madzip_ops())
+        expected_ops = (
+            "gemv_gpu12",
+            "gemv_gpu24",
+            "gemv_gpu224",
+            "decompress_gpu12",
+            "decompress_gpu24",
+            "decompress_gpu224",
+        )
+        for op_name in expected_ops:
+            self.assertTrue(hasattr(torch.ops.madzip, op_name), f"Missing torch.ops.madzip.{op_name}")
+
+        with FakeTensorMode():
+            M, K = 128, 1024
+            x = torch.empty((K,), dtype=torch.bfloat16)
+            bias = torch.empty((M,), dtype=torch.bfloat16)
+            sm = torch.empty((M * K,), dtype=torch.uint8)
+            nib = torch.empty((M * K // 2,), dtype=torch.uint8)
+            t0 = torch.empty((M * K // 4,), dtype=torch.uint8)
+            t1 = torch.empty((64,), dtype=torch.uint8)
+            t2 = torch.empty((32,), dtype=torch.uint8)
+            t3 = torch.empty((16,), dtype=torch.uint8)
+            off = torch.empty((M + 1,), dtype=torch.int32)
+            cb15 = torch.empty((15,), dtype=torch.uint8)
+            cb18 = torch.empty((18,), dtype=torch.uint8)
+            cb21 = torch.empty((21,), dtype=torch.uint8)
+
+            y12 = torch.ops.madzip.gemv_gpu12(x, sm, nib, t3, off, cb15, bias, M, K, K, 1)
+            y12_nb = torch.ops.madzip.gemv_gpu12(x, sm, nib, t3, off, cb15, None, M, K, K, 1)
+            y24 = torch.ops.madzip.gemv_gpu24(x, sm, t0, t1, t2, off[:M], off[:M], cb18, bias, M, K)
+            y224 = torch.ops.madzip.gemv_gpu224(x, sm, t0, t1, t2, t3, off, off, off, cb21, None, M, K, K, 1)
+            for y in (y12, y12_nb, y24, y224):
+                self.assertEqual(tuple(y.shape), (M,))
+                self.assertEqual(y.dtype, torch.bfloat16)
+
+            d12 = torch.ops.madzip.decompress_gpu12(sm, nib, t3, off, cb15, M, K, K, 1)
+            d24 = torch.ops.madzip.decompress_gpu24(sm, t0, t1, t2, off[:M], off[:M], cb18, M, K)
+            d224 = torch.ops.madzip.decompress_gpu224(sm, t0, t1, t2, t3, off, off, off, cb21, M, K, K, 1)
+            for d in (d12, d24, d224):
+                self.assertEqual(tuple(d.shape), (M, K))
+                self.assertEqual(d.dtype, torch.bfloat16)
+
+    def test_gpu24_cuda_decompress_warp_mirror_exact(self):
+        """Mirror exact madzip_gpu24_decompress_kernel SWAR + warp scan logic on CPU."""
+        from madzip.gpu.format import _encode_gpu24_pure_numpy
+
+        for rows, cols in ((1, 1024), (5, 1024), (3, 2048)):
+            w_u16 = _make_fake_bf16_weights(rows * cols, seed=rows * 73 + cols).reshape(rows, cols)
+            # Inject rare Tier-2 exponents in first and last tile
+            for k in range(30):
+                w_u16[0, k] = np.uint16((((k * 7) & 0xFF) << 7) | (k & 0x7F) | ((k & 1) << 15))
+                w_u16[rows - 1, cols - 1 - k] = np.uint16((((k * 11) & 0xFF) << 7) | (k & 0x7F))
+
+            packed = _encode_gpu24_pure_numpy(w_u16.ravel(), w_u16.shape)
+            num_tiles = (rows * cols) >> 10
+            sm_u32 = np.frombuffer(packed.sm.tobytes(), dtype="<u4")
+            t0_u32 = np.frombuffer(packed.tier0_packed.tobytes(), dtype="<u4")
+            cb7 = [int(c) << 7 for c in packed.codebook]
+            out = np.empty(rows * cols, dtype=np.uint16)
+
+            for tid in range(num_tiles):
+                tile_base = tid << 10
+                sub_t1_base = int(packed.tile_t1_offsets[tid])
+                has_t1 = (tid + 1 == num_tiles) or (int(packed.tile_t1_offsets[tid + 1]) > sub_t1_base)
+                sub_t2_base = int(packed.tile_t2_offsets[tid])
+                has_t2 = (tid + 1 == num_tiles) or (int(packed.tile_t2_offsets[tid + 1]) > sub_t2_base)
+
+                for sub in range(2):
+                    lane_t0 = [int(t0_u32[(tile_base + (sub << 9) + (l << 4)) >> 4]) for l in range(32)]
+                    lane_p1 = [0] * 32
+                    lane_p2 = [0] * 32
+                    if has_t1:
+                        lane_t1_cnt = [((lane_t0[l] & (lane_t0[l] >> 1)) & 0x55555555).bit_count() for l in range(32)]
+                        run1 = 0
+                        for l in range(32):
+                            lane_p1[l] = sub_t1_base + run1
+                            run1 += lane_t1_cnt[l]
+                        sub_t1_base += run1
+                        if has_t2:
+                            run2 = 0
+                            for l in range(32):
+                                c2 = 0
+                                for q in range(lane_t1_cnt[l]):
+                                    idx1 = lane_p1[l] + q
+                                    c1 = (int(packed.tier1_packed[idx1 >> 1]) >> ((idx1 & 1) << 2)) & 15
+                                    if c1 == 15:
+                                        c2 += 1
+                                lane_p2[l] = sub_t2_base + run2
+                                run2 += c2
+                            sub_t2_base += run2
+
+                    for l in range(32):
+                        local_k = (sub << 9) + (l << 4)
+                        t0w = lane_t0[l]
+                        p1 = lane_p1[l]
+                        p2 = lane_p2[l]
+                        sm_base = (tile_base + local_k) >> 2
+                        for widx in range(4):
+                            sw = int(sm_u32[sm_base + widx])
+                            for b in range(4):
+                                j = (widx << 2) + b
+                                sm_b = (sw >> (b << 3)) & 0xFF
+                                c0 = (t0w >> (j << 1)) & 3
+                                if c0 < 3:
+                                    exp7 = cb7[c0]
+                                else:
+                                    c1 = (int(packed.tier1_packed[p1 >> 1]) >> ((p1 & 1) << 2)) & 15
+                                    p1 += 1
+                                    if has_t2 and c1 == 15:
+                                        exp7 = int(packed.tier2_raw[p2]) << 7
+                                        p2 += 1
+                                    else:
+                                        exp7 = cb7[3 + c1]
+                                out[tile_base + local_k + j] = np.uint16(((sm_b & 0x80) << 8) | exp7 | (sm_b & 0x7F))
+
+            self.assertTrue(np.array_equal(out.reshape(rows, cols), w_u16), f"GPU24 CUDA decompress mirror failed {(rows, cols)}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

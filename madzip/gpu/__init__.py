@@ -4,6 +4,7 @@ from .cuda_ext import (
     cuda_ext_error,
     decompress_gpu12_cuda,
     decompress_gpu224_cuda,
+    decompress_gpu24_cuda,
     gemv_gpu12_cuda,
     gemv_gpu224_cuda,
     gemv_gpu24_cuda,
@@ -57,9 +58,10 @@ __all__ = [
     "gemv_gpu224_triton",
     "decompress_gpu12_cuda",
     "gemv_gpu12_cuda",
+    "decompress_gpu24_cuda",
+    "gemv_gpu24_cuda",
     "decompress_gpu224_cuda",
     "gemv_gpu224_cuda",
-    "gemv_gpu24_cuda",
 ]
 
 if HAS_TORCH:

@@ -15,6 +15,7 @@ import numpy as np
 from .cuda_ext import (
     decompress_gpu12_cuda,
     decompress_gpu224_cuda,
+    decompress_gpu24_cuda,
     gemv_gpu12_cuda,
     gemv_gpu224_cuda,
     gemv_gpu24_cuda,
@@ -99,9 +100,14 @@ if HAS_TORCH:
             backend: str = "auto",
         ):
             super().__init__()
-            self.codec = codec
             self.backend = _resolve_backend(backend, codec)
             self.weight_shape = (int(w_u16.shape[0]), int(w_u16.shape[1]))
+            # GPU24 native CUDA requires K % 1024 == 0; automatically promote non-1024-K
+            # layers (e.g., Qwen2.5-14B down_proj K=13824 or 1.5B K=1536) to row-aligned
+            # GPU224 CUDA so every layer stays 100% native CUDA & 0-graph-break CUDA Graphs.
+            if codec == "gpu24" and self.backend == "cuda" and (self.weight_shape[1] % 1024 != 0):
+                codec = "gpu224"
+            self.codec = codec
 
             if codec == "gpu12":
                 packed12: GPU12Packed = encode_gpu12_numpy(w_u16)
@@ -210,6 +216,18 @@ if HAS_TORCH:
                     self.cols,
                     self.cols_pad,
                     self.tiles_per_row,
+                    out_buf=scratch,
+                )
+            if self.backend == "cuda" and ((self.rows * self.cols) % 1024 == 0):
+                return decompress_gpu24_cuda(
+                    self.sm,
+                    self.tier0_packed,
+                    self.tier1_packed,
+                    self.tier2_raw,
+                    self.tile_t1_offsets,
+                    self.tile_t2_offsets,
+                    self.codebook,
+                    self.weight_shape,
                     out_buf=scratch,
                 )
             return decompress_gpu24_triton(
@@ -465,14 +483,16 @@ if HAS_TORCH:
         model: nn.Module,
         mode: str = "reduce-overhead",
         fullgraph: bool = False,
+        dynamic: bool = False,
         static_cache: bool = True,
     ) -> nn.Module:
         """
         Enable `torch.compile` + CUDA Graphs (`mode="reduce-overhead"`) on a MadZip-compressed model.
 
         Pre-warms the native CUDA C++ extension and `torch.ops.madzip.*` custom ops before graph
-        capture, configures Hugging Face `generation_config.cache_implementation = "static"` when
-        present, and compiles `model.forward` to eliminate per-layer eager Python dispatch overhead.
+        capture, marks each autoregressive step boundary for PyTorch CUDAGraphTrees, configures
+        Hugging Face `generation_config.cache_implementation = "static"` when present, and
+        compiles `model.forward` to eliminate per-layer eager Python dispatch overhead.
         """
         from .ops import register_madzip_ops
 
@@ -483,5 +503,16 @@ if HAS_TORCH:
                 model.generation_config.cache_implementation = "static"
             except Exception:
                 pass
-        model.forward = torch.compile(model.forward, mode=mode, fullgraph=fullgraph)  # type: ignore[method-assign]
+        compiled_fwd = torch.compile(model.forward, mode=mode, fullgraph=fullgraph, dynamic=dynamic)
+        compiler_mod = getattr(torch, "compiler", None)
+        mark_step = getattr(compiler_mod, "cudagraph_mark_step_begin", None) if compiler_mod is not None else None
+
+        if mark_step is not None and mode in ("reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"):
+            def _guarded_forward(*args, **kwargs):
+                mark_step()
+                return compiled_fwd(*args, **kwargs)
+
+            model.forward = _guarded_forward  # type: ignore[method-assign]
+        else:
+            model.forward = compiled_fwd  # type: ignore[method-assign]
         return model

@@ -71,7 +71,7 @@ def _get_cuda_ext(verbose: bool = False):
         cuda_cflags = ["-O3", "-lineinfo"]
         if all_dtypes:
             cuda_cflags.append("-DMADZIP_CUDA_ALL_DTYPES")
-        ext_name = "madzip_cuda_v040_all" if all_dtypes else "madzip_cuda_v040_bf16"
+        ext_name = "madzip_cuda_v041_all" if all_dtypes else "madzip_cuda_v041_bf16"
 
         host_cflags = ["/O2"] if os.name == "nt" else ["-O3"]
         _CUDA_EXT = load(
@@ -233,6 +233,62 @@ def gemv_gpu224_cuda(
         int(cols_pad),
         int(tiles_per_row),
     )
+
+
+def decompress_gpu24_cuda(
+    sm: "torch.Tensor",
+    tier0_packed: "torch.Tensor",
+    tier1_packed: "torch.Tensor",
+    tier2_raw: "torch.Tensor",
+    tile_t1_offsets: "torch.Tensor",
+    tile_t2_offsets: "torch.Tensor",
+    codebook: "torch.Tensor",
+    shape: tuple[int, ...],
+    out_buf: "torch.Tensor | None" = None,
+) -> "torch.Tensor":
+    """Bit-exact MadZip-GPU24 -> BF16 tensor decompression using native CUDA C++ (numel % 1024 == 0)."""
+    numel = 1
+    for dim in shape:
+        numel *= int(dim)
+    rows = int(shape[0]) if len(shape) >= 2 else 1
+    cols = int(numel // rows) if rows > 0 else 0
+
+    if HAS_CUSTOM_OP and (out_buf is None or _is_compiling()):
+        register_madzip_ops()
+        out_2d = torch.ops.madzip.decompress_gpu24(
+            sm,
+            tier0_packed,
+            tier1_packed,
+            tier2_raw,
+            tile_t1_offsets,
+            tile_t2_offsets,
+            codebook,
+            rows,
+            cols,
+        )
+        return out_2d.view(shape)
+
+    ext = _CUDA_EXT if _CUDA_EXT is not None else _get_cuda_ext()
+    if ext is None:
+        raise RuntimeError(f"MadZip CUDA extension unavailable: {_CUDA_EXT_ERROR}")
+
+    if out_buf is None or out_buf.numel() < numel:
+        out_i16 = torch.empty(numel, dtype=torch.int16, device=sm.device)
+    else:
+        out_i16 = out_buf[:numel]
+
+    ext.decompress_gpu24_into(
+        sm,
+        tier0_packed,
+        tier1_packed,
+        tier2_raw,
+        tile_t1_offsets,
+        tile_t2_offsets,
+        codebook,
+        out_i16,
+        numel,
+    )
+    return out_i16.view(torch.bfloat16).view(shape)
 
 
 def gemv_gpu24_cuda(

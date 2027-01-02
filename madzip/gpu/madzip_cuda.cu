@@ -1,11 +1,12 @@
-// madzip_cuda.cu — MadZip v0.3 Native CUDA C++ Warp-__popc Kernels
+// madzip_cuda.cu — MadZip v0.4 Native CUDA C++ Warp-__popc Kernels
 //
 // Zero-quantization, bit-exact lossless BF16 VRAM decompression & fused GEMV kernels:
 //   1. madzip_gpu224_decompress_kernel : bit-exact GPU224 (2+2+4+8) -> BF16 tensor
 //   2. madzip_gpu224_gemv_kernel       : fused GPU224 warp-__popc + uint4 + shared-x GEMV (any M, K)
-//   3. madzip_gpu24_gemv_kernel        : fused GPU24  warp-__popc + uint4 + shared-x GEMV (K % 1024 == 0)
-//   4. madzip_gpu12_decompress_kernel  : bit-exact GPU12  (12-bit Nibble speed mode) -> BF16 tensor
-//   5. madzip_gpu12_gemv_kernel        : branchless GPU12 speed GEMV (zero prefix sum on >95% tiles)
+//   3. madzip_gpu24_decompress_kernel  : bit-exact GPU24  (2+4+8) -> BF16 tensor (numel % 1024 == 0)
+//   4. madzip_gpu24_gemv_kernel        : fused GPU24  warp-__popc + uint4 + shared-x GEMV (K % 1024 == 0)
+//   5. madzip_gpu12_decompress_kernel  : bit-exact GPU12  (12-bit Nibble speed mode) -> BF16 tensor
+//   6. madzip_gpu12_gemv_kernel        : branchless GPU12 speed GEMV (zero prefix sum on >85% tiles)
 //
 // Design principles (beats Triton v0.2 tl.cumsum bottleneck):
 //   - Zero shared-memory Blelloch scan: SWAR (t0 & (t0 >> 1)) & 0x55555555u + hardware __popc()
@@ -460,7 +461,117 @@ void madzip_gpu224_gemv_kernel(
 }
 
 // ============================================================================
-// 3. MadZip-GPU24 Fused Warp-__popc GEMV Kernel (2+4+8 format, K % 1024 == 0)
+// 3. MadZip-GPU24 Bit-Exact Decompression Kernel (2+4+8, numel % 1024 == 0)
+// ============================================================================
+__global__ __launch_bounds__(128, 6)
+void madzip_gpu24_decompress_kernel(
+    const uint8_t* __restrict__ sm,
+    const uint8_t* __restrict__ tier0,
+    const uint8_t* __restrict__ tier1,
+    const uint8_t* __restrict__ tier2,
+    const int32_t* __restrict__ tile_t1_offsets,
+    const int32_t* __restrict__ tile_t2_offsets,
+    const uint8_t* __restrict__ codebook,
+    uint16_t* __restrict__ out_u16,
+    int num_tiles
+) {
+    __shared__ uint32_t s_cb7[18];
+    const int tid_blk = threadIdx.x;
+    if (tid_blk < 18) {
+        s_cb7[tid_blk] = static_cast<uint32_t>(codebook[tid_blk]) << 7;
+    }
+    __syncthreads();
+
+    const int warp_id = tid_blk >> 5;
+    const int lane = tid_blk & 31;
+    const int tid = blockIdx.x * 4 + warp_id;
+    if (tid >= num_tiles) return;
+
+    const uint32_t e0 = s_cb7[0];
+    const uint32_t e1 = s_cb7[1];
+    const uint32_t e2 = s_cb7[2];
+
+    const int64_t tile_base = static_cast<int64_t>(tid) << 10;
+    const uint8_t* sm_tile = sm + tile_base;
+    const uint8_t* t0_tile = tier0 + (tile_base >> 2);
+    uint16_t* out_tile = out_u16 + tile_base;
+
+    int sub_t1_base = tile_t1_offsets[tid];
+    const bool has_t1 = (tid + 1 == num_tiles) || (tile_t1_offsets[tid + 1] > sub_t1_base);
+    int sub_t2_base = tile_t2_offsets[tid];
+    const bool has_t2 = (tid + 1 == num_tiles) || (tile_t2_offsets[tid + 1] > sub_t2_base);
+
+    #pragma unroll 2
+    for (int sub = 0; sub < 2; ++sub) {
+        const int local_k = (sub << 9) + (lane << 4);
+        const uint4 sm4 = *reinterpret_cast<const uint4*>(sm_tile + local_k);
+        const uint32_t t0_word = *reinterpret_cast<const uint32_t*>(t0_tile + (local_k >> 2));
+
+        int p1 = 0;
+        int p2 = 0;
+        if (has_t1) {
+            const uint32_t t1_mask = (t0_word & (t0_word >> 1)) & 0x55555555u;
+            const int lane_t1_cnt = __popc(t1_mask);
+            const int inc1 = warp_inclusive_scan(lane_t1_cnt, lane);
+            p1 = sub_t1_base + (inc1 - lane_t1_cnt);
+            sub_t1_base += __shfl_sync(0xFFFFFFFFu, inc1, 31);
+
+            if (has_t2) {
+                int lane_t2_cnt = 0;
+                for (int q = 0; q < lane_t1_cnt; ++q) {
+                    const int idx1 = p1 + q;
+                    const uint32_t c1 = (tier1[idx1 >> 1] >> ((idx1 & 1) << 2)) & 15u;
+                    lane_t2_cnt += (c1 == 15u);
+                }
+                const int inc2 = warp_inclusive_scan(lane_t2_cnt, lane);
+                p2 = sub_t2_base + (inc2 - lane_t2_cnt);
+                sub_t2_base += __shfl_sync(0xFFFFFFFFu, inc2, 31);
+            }
+        }
+
+        alignas(16) uint16_t out16[16];
+        const uint32_t sm_words[4] = {sm4.x, sm4.y, sm4.z, sm4.w};
+        #pragma unroll
+        for (int widx = 0; widx < 4; ++widx) {
+            const uint32_t sw = sm_words[widx];
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int j = (widx << 2) + b;
+                const uint32_t sm_b = (sw >> (b << 3)) & 0xFFu;
+                const uint32_t c0 = (t0_word >> (j << 1)) & 3u;
+                uint32_t exp7;
+                if (c0 < 3u) {
+                    exp7 = (c0 == 0u) ? e0 : ((c0 == 1u) ? e1 : e2);
+                } else {
+                    const uint32_t c1 = (tier1[p1 >> 1] >> ((p1 & 1) << 2)) & 15u;
+                    ++p1;
+                    if (has_t2 && c1 == 15u) {
+                        exp7 = static_cast<uint32_t>(tier2[p2++]) << 7;
+                    } else {
+                        exp7 = s_cb7[3 + c1];
+                    }
+                }
+                out16[j] = static_cast<uint16_t>(((sm_b & 0x80u) << 8) | exp7 | (sm_b & 0x7Fu));
+            }
+        }
+
+        uint16_t* dst = out_tile + local_k;
+        if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+            uint4* dst4 = reinterpret_cast<uint4*>(dst);
+            const uint4* src4 = reinterpret_cast<const uint4*>(out16);
+            dst4[0] = src4[0];
+            dst4[1] = src4[1];
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                dst[j] = out16[j];
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. MadZip-GPU24 Fused Warp-__popc GEMV Kernel (2+4+8 format, K % 1024 == 0)
 // ============================================================================
 template <typename scalar_t>
 __global__ __launch_bounds__(128, 6)
@@ -1071,6 +1182,45 @@ torch::Tensor gemv_gpu224_cuda_launch(
     return y;
 }
 
+void decompress_gpu24_cuda_into(
+    torch::Tensor sm,
+    torch::Tensor tier0,
+    torch::Tensor tier1,
+    torch::Tensor tier2,
+    torch::Tensor tile_t1_offsets,
+    torch::Tensor tile_t2_offsets,
+    torch::Tensor codebook,
+    torch::Tensor out_i16,
+    int64_t numel
+) {
+    TORCH_CHECK(sm.is_cuda(), "sm must be a CUDA tensor");
+    TORCH_CHECK(out_i16.is_cuda() && out_i16.scalar_type() == at::kShort, "out_i16 must be CUDA int16");
+    if (numel == 0) return;
+    TORCH_CHECK((numel & 1023) == 0, "decompress_gpu24_cuda requires numel % 1024 == 0");
+
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(sm.data_ptr()) & 15u) == 0u, "sm must be 16-byte aligned");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(tier0.data_ptr()) & 3u) == 0u, "tier0 must be 4-byte aligned");
+
+    c10::cuda::CUDAGuard device_guard(sm.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    const int num_tiles = static_cast<int>(numel >> 10);
+    const int blocks = (num_tiles + 3) / 4;
+
+    madzip_gpu24_decompress_kernel<<<blocks, 128, 0, stream>>>(
+        sm.data_ptr<uint8_t>(),
+        tier0.data_ptr<uint8_t>(),
+        tier1.data_ptr<uint8_t>(),
+        tier2.data_ptr<uint8_t>(),
+        tile_t1_offsets.data_ptr<int32_t>(),
+        tile_t2_offsets.data_ptr<int32_t>(),
+        codebook.data_ptr<uint8_t>(),
+        reinterpret_cast<uint16_t*>(out_i16.data_ptr<int16_t>()),
+        num_tiles
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 torch::Tensor gemv_gpu24_cuda_launch(
     torch::Tensor x,
     torch::Tensor sm,
@@ -1336,7 +1486,8 @@ torch::Tensor gemv_gpu12_cuda_launch(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("decompress_gpu12_into", &decompress_gpu12_cuda_into, "MadZip-GPU12 bit-exact CUDA decode");
     m.def("gemv_gpu12", &gemv_gpu12_cuda_launch, "MadZip-GPU12 branchless speed CUDA GEMV");
+    m.def("decompress_gpu24_into", &decompress_gpu24_cuda_into, "MadZip-GPU24 bit-exact CUDA decode (numel % 1024 == 0)");
+    m.def("gemv_gpu24", &gemv_gpu24_cuda_launch, "MadZip-GPU24 fused warp-popc CUDA GEMV (K % 1024 == 0)");
     m.def("decompress_gpu224_into", &decompress_gpu224_cuda_into, "MadZip-GPU224 bit-exact CUDA decode");
     m.def("gemv_gpu224", &gemv_gpu224_cuda_launch, "MadZip-GPU224 fused warp-popc CUDA GEMV");
-    m.def("gemv_gpu24", &gemv_gpu24_cuda_launch, "MadZip-GPU24 fused warp-popc CUDA GEMV (K % 1024 == 0)");
 }

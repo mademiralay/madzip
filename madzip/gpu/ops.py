@@ -242,6 +242,48 @@ def register_madzip_ops() -> bool:
     ) -> torch.Tensor:
         return sm.new_empty((rows, cols), dtype=torch.bfloat16)
 
+    @torch.library.custom_op("madzip::decompress_gpu24", mutates_args=())
+    def _decompress_gpu24_op(
+        sm: torch.Tensor,
+        tier0_packed: torch.Tensor,
+        tier1_packed: torch.Tensor,
+        tier2_raw: torch.Tensor,
+        tile_t1_offsets: torch.Tensor,
+        tile_t2_offsets: torch.Tensor,
+        codebook: torch.Tensor,
+        rows: int,
+        cols: int,
+    ) -> torch.Tensor:
+        ext = _require_ext()
+        numel = int(rows) * int(cols)
+        out_i16 = torch.empty(numel, dtype=torch.int16, device=sm.device)
+        ext.decompress_gpu24_into(
+            sm,
+            tier0_packed,
+            tier1_packed,
+            tier2_raw,
+            tile_t1_offsets,
+            tile_t2_offsets,
+            codebook,
+            out_i16,
+            numel,
+        )
+        return out_i16.view(torch.bfloat16).view(rows, cols)
+
+    @_decompress_gpu24_op.register_fake
+    def _decompress_gpu24_fake(
+        sm: torch.Tensor,
+        tier0_packed: torch.Tensor,
+        tier1_packed: torch.Tensor,
+        tier2_raw: torch.Tensor,
+        tile_t1_offsets: torch.Tensor,
+        tile_t2_offsets: torch.Tensor,
+        codebook: torch.Tensor,
+        rows: int,
+        cols: int,
+    ) -> torch.Tensor:
+        return sm.new_empty((rows, cols), dtype=torch.bfloat16)
+
     @torch.library.custom_op("madzip::decompress_gpu224", mutates_args=())
     def _decompress_gpu224_op(
         sm: torch.Tensor,
