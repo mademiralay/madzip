@@ -52,11 +52,12 @@ def _get_cuda_ext(verbose: bool = False):
             major, minor = torch.cuda.get_device_capability(0)
             os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
 
+        host_cflags = ["/O2"] if os.name == "nt" else ["-O3"]
         _CUDA_EXT = load(
             name="madzip_cuda_v031",
             sources=[str(cu_path)],
             extra_cuda_cflags=["-O3", "-lineinfo"],
-            extra_cflags=["-O3"],
+            extra_cflags=host_cflags,
             with_cuda=True,
             verbose=verbose,
         )
