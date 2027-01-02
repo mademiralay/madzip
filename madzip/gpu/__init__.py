@@ -23,6 +23,7 @@ from .format224 import (
     encode_gpu224_numpy,
 )
 from .linear import HAS_TORCH
+from .ops import HAS_CUSTOM_OP, register_madzip_ops
 from .triton_kernels import (
     HAS_TRITON,
     decompress_gpu224_triton,
@@ -46,8 +47,10 @@ __all__ = [
     "decode_gpu224_numpy",
     "HAS_TORCH",
     "HAS_TRITON",
+    "HAS_CUSTOM_OP",
     "has_cuda_ext",
     "cuda_ext_error",
+    "register_madzip_ops",
     "decompress_gpu24_triton",
     "gemv_gpu24_triton",
     "decompress_gpu224_triton",
@@ -60,6 +63,6 @@ __all__ = [
 ]
 
 if HAS_TORCH:
-    from .linear import MadZipLinear, compress_model_vram
+    from .linear import MadZipLinear, compile_madzip_model, compress_model_vram
 
-    __all__.extend(["MadZipLinear", "compress_model_vram"])
+    __all__.extend(["MadZipLinear", "compress_model_vram", "compile_madzip_model"])

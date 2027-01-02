@@ -1,16 +1,20 @@
 """
-JIT loader and Python wrappers for MadZip v0.3 Native CUDA C++ Warp-__popc Kernels.
+JIT loader and Python wrappers for MadZip v0.4 Native CUDA C++ Warp-__popc Kernels.
 
 Automatically compiles `madzip_cuda.cu` on first CUDA call via `torch.utils.cpp_extension.load`
-(cached in `~/.cache/torch_extensions/`), and degrades cleanly to `None` if `nvcc` is unavailable
-so Triton kernels act as an automatic fallback.
+(cached in `~/.cache/torch_extensions/`), registers `torch.library.custom_op` (`torch.ops.madzip.*`)
+for 0-graph-break `torch.compile(mode="reduce-overhead")` / CUDA Graph capture, and degrades
+cleanly to `None` if `nvcc` is unavailable so Triton kernels act as an automatic fallback.
+
+Set `MADZIP_CUDA_ALL_DTYPES=1` to also compile native FP16/FP32 GEMV templates; by default
+only BF16 templates are instantiated for ~3x faster cold-start JIT builds (FP16/FP32 activations
+still work automatically via BF16 cast fallback).
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
-import shutil
 import warnings
 
 try:
@@ -20,9 +24,20 @@ try:
 except ImportError:
     HAS_TORCH = False
 
+from .ops import HAS_CUSTOM_OP, register_madzip_ops
+
 _CUDA_EXT = None
 _CUDA_EXT_TRIED = False
 _CUDA_EXT_ERROR: str | None = None
+
+
+def _is_compiling() -> bool:
+    if not HAS_TORCH:
+        return False
+    compiler = getattr(torch, "compiler", None)
+    if compiler is not None and hasattr(compiler, "is_compiling"):
+        return bool(compiler.is_compiling())
+    return False
 
 
 def _get_cuda_ext(verbose: bool = False):
@@ -47,20 +62,27 @@ def _get_cuda_ext(verbose: bool = False):
     try:
         from torch.utils.cpp_extension import load
 
-        # Let PyTorch target only the active GPU arch for fast (~8-15s) JIT builds
+        # Let PyTorch target only the active GPU arch for fast JIT builds
         if "TORCH_CUDA_ARCH_LIST" not in os.environ:
             major, minor = torch.cuda.get_device_capability(0)
             os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
 
+        all_dtypes = os.environ.get("MADZIP_CUDA_ALL_DTYPES", "").strip() in ("1", "true", "yes")
+        cuda_cflags = ["-O3", "-lineinfo"]
+        if all_dtypes:
+            cuda_cflags.append("-DMADZIP_CUDA_ALL_DTYPES")
+        ext_name = "madzip_cuda_v040_all" if all_dtypes else "madzip_cuda_v040_bf16"
+
         host_cflags = ["/O2"] if os.name == "nt" else ["-O3"]
         _CUDA_EXT = load(
-            name="madzip_cuda_v031",
+            name=ext_name,
             sources=[str(cu_path)],
-            extra_cuda_cflags=["-O3", "-lineinfo"],
+            extra_cuda_cflags=cuda_cflags,
             extra_cflags=host_cflags,
             with_cuda=True,
             verbose=verbose,
         )
+        register_madzip_ops()
         return _CUDA_EXT
     except Exception as exc:
         _CUDA_EXT_ERROR = str(exc)
@@ -73,7 +95,7 @@ def _get_cuda_ext(verbose: bool = False):
 
 
 def has_cuda_ext(verbose: bool = False) -> bool:
-    """Return True if the native MadZip v0.3 CUDA C++ warp-__popc extension is ready."""
+    """Return True if the native MadZip CUDA C++ warp-__popc extension is ready."""
     return _get_cuda_ext(verbose=verbose) is not None
 
 
@@ -100,7 +122,26 @@ def decompress_gpu224_cuda(
     out_buf: "torch.Tensor | None" = None,
 ) -> "torch.Tensor":
     """Bit-exact MadZip-GPU224 -> BF16 tensor decompression using native CUDA C++."""
-    ext = _get_cuda_ext()
+    if HAS_CUSTOM_OP and (out_buf is None or _is_compiling()):
+        register_madzip_ops()
+        out_2d = torch.ops.madzip.decompress_gpu224(
+            sm,
+            tier0_packed,
+            tier1_packed,
+            tier2_packed,
+            tier3_raw,
+            tile_t1_offsets,
+            tile_t2_offsets,
+            tile_t3_offsets,
+            codebook,
+            int(rows),
+            int(cols),
+            int(cols_pad),
+            int(tiles_per_row),
+        )
+        return out_2d.view(shape)
+
+    ext = _CUDA_EXT if _CUDA_EXT is not None else _get_cuda_ext()
     if ext is None:
         raise RuntimeError(f"MadZip CUDA extension unavailable: {_CUDA_EXT_ERROR}")
 
@@ -147,7 +188,27 @@ def gemv_gpu224_cuda(
     bias: "torch.Tensor | None" = None,
 ) -> "torch.Tensor":
     """Fused MadZip-GPU224 warp-__popc CUDA GEMV: y = W @ x_1d (+ bias) for arbitrary (M, K)."""
-    ext = _get_cuda_ext()
+    if HAS_CUSTOM_OP:
+        register_madzip_ops()
+        return torch.ops.madzip.gemv_gpu224(
+            x_1d,
+            sm,
+            tier0_packed,
+            tier1_packed,
+            tier2_packed,
+            tier3_raw,
+            tile_t1_offsets,
+            tile_t2_offsets,
+            tile_t3_offsets,
+            codebook,
+            bias,
+            int(rows),
+            int(cols),
+            int(cols_pad),
+            int(tiles_per_row),
+        )
+
+    ext = _CUDA_EXT if _CUDA_EXT is not None else _get_cuda_ext()
     if ext is None:
         raise RuntimeError(f"MadZip CUDA extension unavailable: {_CUDA_EXT_ERROR}")
 
@@ -187,11 +248,27 @@ def gemv_gpu24_cuda(
     bias: "torch.Tensor | None" = None,
 ) -> "torch.Tensor":
     """Fused MadZip-GPU24 warp-__popc CUDA GEMV: y = W @ x_1d (+ bias), requires K % 1024 == 0."""
-    ext = _get_cuda_ext()
+    M, K = int(shape[0]), int(shape[1])
+    if HAS_CUSTOM_OP:
+        register_madzip_ops()
+        return torch.ops.madzip.gemv_gpu24(
+            x_1d,
+            sm,
+            tier0_packed,
+            tier1_packed,
+            tier2_raw,
+            tile_t1_offsets,
+            tile_t2_offsets,
+            codebook,
+            bias,
+            M,
+            K,
+        )
+
+    ext = _CUDA_EXT if _CUDA_EXT is not None else _get_cuda_ext()
     if ext is None:
         raise RuntimeError(f"MadZip CUDA extension unavailable: {_CUDA_EXT_ERROR}")
 
-    M, K = int(shape[0]), int(shape[1])
     xc = x_1d.contiguous()
     has_bias = bias is not None
     bias_arg = bias if has_bias else xc
@@ -225,7 +302,22 @@ def decompress_gpu12_cuda(
     out_buf: "torch.Tensor | None" = None,
 ) -> "torch.Tensor":
     """Bit-exact MadZip-GPU12 -> BF16 tensor decompression using native CUDA C++."""
-    ext = _get_cuda_ext()
+    if HAS_CUSTOM_OP and (out_buf is None or _is_compiling()):
+        register_madzip_ops()
+        out_2d = torch.ops.madzip.decompress_gpu12(
+            sm,
+            nibbles,
+            esc_raw,
+            tile_esc_offsets,
+            codebook,
+            int(rows),
+            int(cols),
+            int(cols_pad),
+            int(tiles_per_row),
+        )
+        return out_2d.view(shape)
+
+    ext = _CUDA_EXT if _CUDA_EXT is not None else _get_cuda_ext()
     if ext is None:
         raise RuntimeError(f"MadZip CUDA extension unavailable: {_CUDA_EXT_ERROR}")
 
@@ -264,7 +356,23 @@ def gemv_gpu12_cuda(
     bias: "torch.Tensor | None" = None,
 ) -> "torch.Tensor":
     """Fused branchless MadZip-GPU12 (Speed Mode) CUDA GEMV: y = W @ x_1d (+ bias) for arbitrary (M, K)."""
-    ext = _get_cuda_ext()
+    if HAS_CUSTOM_OP:
+        register_madzip_ops()
+        return torch.ops.madzip.gemv_gpu12(
+            x_1d,
+            sm,
+            nibbles,
+            esc_raw,
+            tile_esc_offsets,
+            codebook,
+            bias,
+            int(rows),
+            int(cols),
+            int(cols_pad),
+            int(tiles_per_row),
+        )
+
+    ext = _CUDA_EXT if _CUDA_EXT is not None else _get_cuda_ext()
     if ext is None:
         raise RuntimeError(f"MadZip CUDA extension unavailable: {_CUDA_EXT_ERROR}")
 

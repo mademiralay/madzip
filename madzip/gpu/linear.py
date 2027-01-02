@@ -158,8 +158,10 @@ if HAS_TORCH:
                 self.bias = None
 
         def decompress_weight(self) -> torch.Tensor:
+            compiler = getattr(torch, "compiler", None)
+            compiling = bool(compiler is not None and hasattr(compiler, "is_compiling") and compiler.is_compiling())
             numel = self.rows * self.cols
-            scratch = _get_scratch(self.sm.device, numel)
+            scratch = None if compiling else _get_scratch(self.sm.device, numel)
             if self.codec == "gpu12":
                 return decompress_gpu12_cuda(
                     self.sm,
@@ -458,3 +460,28 @@ if HAS_TORCH:
             "vram_linear_gb": total_comp / (1024**3),
             "savings_pct": (1.0 - total_comp / total_orig) * 100.0 if total_orig else 0.0,
         }
+
+    def compile_madzip_model(
+        model: nn.Module,
+        mode: str = "reduce-overhead",
+        fullgraph: bool = False,
+        static_cache: bool = True,
+    ) -> nn.Module:
+        """
+        Enable `torch.compile` + CUDA Graphs (`mode="reduce-overhead"`) on a MadZip-compressed model.
+
+        Pre-warms the native CUDA C++ extension and `torch.ops.madzip.*` custom ops before graph
+        capture, configures Hugging Face `generation_config.cache_implementation = "static"` when
+        present, and compiles `model.forward` to eliminate per-layer eager Python dispatch overhead.
+        """
+        from .ops import register_madzip_ops
+
+        has_cuda_ext()
+        register_madzip_ops()
+        if static_cache and hasattr(model, "generation_config") and model.generation_config is not None:
+            try:
+                model.generation_config.cache_implementation = "static"
+            except Exception:
+                pass
+        model.forward = torch.compile(model.forward, mode=mode, fullgraph=fullgraph)  # type: ignore[method-assign]
+        return model

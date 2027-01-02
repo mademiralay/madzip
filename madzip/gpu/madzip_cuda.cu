@@ -998,6 +998,7 @@ torch::Tensor gemv_gpu224_cuda_launch(
             static_cast<int>(cols_pad),
             static_cast<int>(tiles_per_row)
         );
+#ifdef MADZIP_CUDA_ALL_DTYPES
     } else if (dtype == at::kHalf) {
         madzip_gpu224_gemv_kernel<__half><<<blocks, 128, 0, stream>>>(
             reinterpret_cast<const __half*>(x.data_ptr()),
@@ -1036,6 +1037,32 @@ torch::Tensor gemv_gpu224_cuda_launch(
             static_cast<int>(cols_pad),
             static_cast<int>(tiles_per_row)
         );
+#else
+    } else if (dtype == at::kHalf || dtype == at::kFloat) {
+        auto x_bf16 = x.to(at::kBFloat16).contiguous();
+        auto b_bf16 = has_bias ? bias.to(at::kBFloat16).contiguous() : x_bf16;
+        auto y_bf16 = torch::empty({M}, x_bf16.options());
+        madzip_gpu224_gemv_kernel<__nv_bfloat16><<<blocks, 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr()),
+            sm.data_ptr<uint8_t>(),
+            tier0.data_ptr<uint8_t>(),
+            tier1.data_ptr<uint8_t>(),
+            tier2.data_ptr<uint8_t>(),
+            tier3.data_ptr<uint8_t>(),
+            tile_t1_offsets.data_ptr<int32_t>(),
+            tile_t2_offsets.data_ptr<int32_t>(),
+            tile_t3_offsets.data_ptr<int32_t>(),
+            codebook.data_ptr<uint8_t>(),
+            has_bias ? reinterpret_cast<const __nv_bfloat16*>(b_bf16.data_ptr()) : nullptr,
+            reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr()),
+            static_cast<int>(M),
+            static_cast<int>(K),
+            static_cast<int>(cols_pad),
+            static_cast<int>(tiles_per_row)
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return y_bf16.to(dtype);
+#endif
     } else {
         TORCH_CHECK(false, "gemv_gpu224_cuda supports bfloat16, float16, or float32 activations");
     }
@@ -1094,6 +1121,7 @@ torch::Tensor gemv_gpu24_cuda_launch(
             static_cast<int>(K),
             num_tiles
         );
+#ifdef MADZIP_CUDA_ALL_DTYPES
     } else if (dtype == at::kHalf) {
         madzip_gpu24_gemv_kernel<__half><<<blocks, 128, 0, stream>>>(
             reinterpret_cast<const __half*>(x.data_ptr()),
@@ -1126,6 +1154,29 @@ torch::Tensor gemv_gpu24_cuda_launch(
             static_cast<int>(K),
             num_tiles
         );
+#else
+    } else if (dtype == at::kHalf || dtype == at::kFloat) {
+        auto x_bf16 = x.to(at::kBFloat16).contiguous();
+        auto b_bf16 = has_bias ? bias.to(at::kBFloat16).contiguous() : x_bf16;
+        auto y_bf16 = torch::empty({M}, x_bf16.options());
+        madzip_gpu24_gemv_kernel<__nv_bfloat16><<<blocks, 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr()),
+            sm.data_ptr<uint8_t>(),
+            tier0.data_ptr<uint8_t>(),
+            tier1.data_ptr<uint8_t>(),
+            tier2.data_ptr<uint8_t>(),
+            tile_t1_offsets.data_ptr<int32_t>(),
+            tile_t2_offsets.data_ptr<int32_t>(),
+            codebook.data_ptr<uint8_t>(),
+            has_bias ? reinterpret_cast<const __nv_bfloat16*>(b_bf16.data_ptr()) : nullptr,
+            reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr()),
+            static_cast<int>(M),
+            static_cast<int>(K),
+            num_tiles
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return y_bf16.to(dtype);
+#endif
     } else {
         TORCH_CHECK(false, "gemv_gpu24_cuda supports bfloat16, float16, or float32 activations");
     }
@@ -1221,6 +1272,7 @@ torch::Tensor gemv_gpu12_cuda_launch(
             static_cast<int>(cols_pad),
             static_cast<int>(tiles_per_row)
         );
+#ifdef MADZIP_CUDA_ALL_DTYPES
     } else if (dtype == at::kHalf) {
         madzip_gpu12_gemv_kernel<__half><<<blocks, 128, 0, stream>>>(
             reinterpret_cast<const __half*>(x.data_ptr()),
@@ -1251,6 +1303,28 @@ torch::Tensor gemv_gpu12_cuda_launch(
             static_cast<int>(cols_pad),
             static_cast<int>(tiles_per_row)
         );
+#else
+    } else if (dtype == at::kHalf || dtype == at::kFloat) {
+        auto x_bf16 = x.to(at::kBFloat16).contiguous();
+        auto b_bf16 = has_bias ? bias.to(at::kBFloat16).contiguous() : x_bf16;
+        auto y_bf16 = torch::empty({M}, x_bf16.options());
+        madzip_gpu12_gemv_kernel<__nv_bfloat16><<<blocks, 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr()),
+            sm.data_ptr<uint8_t>(),
+            nibbles.data_ptr<uint8_t>(),
+            esc_raw.data_ptr<uint8_t>(),
+            tile_esc_offsets.data_ptr<int32_t>(),
+            codebook.data_ptr<uint8_t>(),
+            has_bias ? reinterpret_cast<const __nv_bfloat16*>(b_bf16.data_ptr()) : nullptr,
+            reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr()),
+            static_cast<int>(M),
+            static_cast<int>(K),
+            static_cast<int>(cols_pad),
+            static_cast<int>(tiles_per_row)
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return y_bf16.to(dtype);
+#endif
     } else {
         TORCH_CHECK(false, "gemv_gpu12_cuda supports bfloat16, float16, or float32 activations");
     }
