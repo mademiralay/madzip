@@ -14,6 +14,8 @@
 
 Created by **Muhammet Ali Demiralay** ([@mademiralay](https://github.com/mademiralay)).
 
+![MadZip v0.3.0 Live NVIDIA L4 Pareto Benchmark](assets/madzip_v03_pareto_en.png)
+
 ---
 
 ## Why MadZip Works (Beyond Pure-Exponent Entropy)
